@@ -11,6 +11,10 @@ pub enum ProviderError {
     /// 调用了 Adapter 未声明的能力；不会静默模拟。
     #[error("capability {capability} is not supported")]
     Unsupported { capability: Capability },
+    /// 能力整体可用，但这次调用的具体形态不受支持（例如 `AllowForSession` 缺少可应用的
+    /// 会话级原生建议）。调用方可以改用更窄的请求，状态不变。
+    #[error("unsupported {capability}: {reason}")]
+    UnsupportedWithReason { capability: Capability, reason: String },
     /// 某回合正在进行，且不能开始新回合。
     #[error("turn {turn_id} is in progress")]
     TurnInProgress { turn_id: TurnId },
@@ -63,7 +67,7 @@ impl ProviderError {
     /// 映射为协议的稳定错误码。
     pub fn kind(&self) -> ErrorKind {
         match self {
-            ProviderError::Unsupported { .. } => ErrorKind::Unsupported,
+            ProviderError::Unsupported { .. } | ProviderError::UnsupportedWithReason { .. } => ErrorKind::Unsupported,
             ProviderError::TurnInProgress { .. } => ErrorKind::TurnInProgress,
             ProviderError::NoActiveTurn => ErrorKind::NoActiveTurn,
             ProviderError::TurnMismatch { .. } => ErrorKind::TurnMismatch,
@@ -83,6 +87,11 @@ impl From<ProviderError> for regia_protocol::ProtocolError {
         match &err {
             ProviderError::Unsupported { capability } => {
                 out = out.param("capability", capability.as_str());
+            }
+            ProviderError::UnsupportedWithReason { capability, reason } => {
+                out = out
+                    .param("capability", capability.as_str())
+                    .param("reason", reason.clone());
             }
             ProviderError::TurnInProgress { turn_id } | ProviderError::TurnNotRunning { turn_id } => {
                 out = out.param("turn_id", turn_id.to_string());

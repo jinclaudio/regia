@@ -21,7 +21,7 @@ use crate::fake::{FakeAdapter, FakePlan, ScriptStep, StreamGate};
 use crate::{
     AdapterEvent, Capabilities, Capability, ProviderAdapter, ProviderError, Session, SessionContext, TurnInput,
 };
-use regia_protocol::event::{EventPayload, PermissionDecision, TurnOutcome};
+use regia_protocol::event::{EventPayload, PermissionDecision, ToolStatus, TurnOutcome};
 use regia_protocol::ids::{NativeSessionId, PermissionRequestId, TurnId};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -127,6 +127,46 @@ fn fail(check: &'static str, detail: impl Into<String>) -> CheckResult {
     Err((check, detail.into()))
 }
 
+/// 权限场景可观测的副作用：证明「允许」时命令真的执行、「拒绝」时没有执行。
+///
+/// 只靠事件流无法区分「模型说它执行了」与「命令真的跑了」，因此能给出确定副作用的
+/// 被测对象（真实 CLI 或脚本 CLI）在这里声明：允许后工具输出必须包含给定片段，拒绝后
+/// 该片段不得出现，且（可选）给定文件不得存在。
+#[derive(Debug, Clone, Default)]
+pub struct PermissionExpectation {
+    /// 允许后必须出现在某条 `ToolUpdate` 输出里的片段。
+    pub allowed_output: Option<String>,
+    /// 拒绝后不得存在的文件（相对会话 cwd）。
+    pub denied_path: Option<std::path::PathBuf>,
+    /// 允许后必须存在的文件（相对会话 cwd）。
+    pub allowed_path: Option<std::path::PathBuf>,
+}
+
+impl PermissionExpectation {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_allowed_output(mut self, output: impl Into<String>) -> Self {
+        self.allowed_output = Some(output.into());
+        self
+    }
+
+    pub fn with_denied_path(mut self, path: impl Into<std::path::PathBuf>) -> Self {
+        self.denied_path = Some(path.into());
+        self
+    }
+
+    pub fn with_allowed_path(mut self, path: impl Into<std::path::PathBuf>) -> Self {
+        self.allowed_path = Some(path.into());
+        self
+    }
+
+    fn is_empty(&self) -> bool {
+        self.allowed_output.is_none() && self.denied_path.is_none() && self.allowed_path.is_none()
+    }
+}
+
 /// 被测对象。实现者通常把 Adapter 的构造参数（CLI 路径、环境）保存在结构体里。
 pub trait ContractSubject: Send + Sync + std::fmt::Debug {
     /// Provider id（`fake`、`claude-code`、`codex`）。
@@ -168,6 +208,22 @@ pub trait ContractSubject: Send + Sync + std::fmt::Debug {
     /// 单个场景的等待上限。
     fn timeout(&self) -> Duration {
         DEFAULT_TIMEOUT
+    }
+
+    /// 权限场景的可观测副作用；`None` 表示只断言事件流（fake 无法真的执行命令）。
+    ///
+    /// 声明后套件会额外跑一个「拒绝」回合，并断言副作用没有发生。
+    fn permission_expectation(&self) -> Option<PermissionExpectation> {
+        None
+    }
+
+    /// 场景里发送给 Agent 的用户输入。真实 CLI 的模型行为不可控，可在这里给出更短的提示
+    /// 以控制成本；返回 `None` 使用套件内置的默认文本。
+    ///
+    /// fake 不需要覆盖（脚本只看步骤顺序）；真实 Adapter 常用更短的提示与更慢的节奏。
+    fn turn_text(&self, scenario: ContractScenario) -> Option<String> {
+        let _ = scenario;
+        None
     }
 }
 
@@ -220,11 +276,18 @@ pub async fn run_contract(subject: &dyn ContractSubject) -> Result<Vec<ScenarioR
         let prepared = subject.prepare(scenario);
         let target = ContractTarget {
             adapter: prepared.adapter.as_ref(),
+            permission_expectation: subject.permission_expectation(),
             cwd: subject.cwd(),
             cancel_grace: subject.cancel_grace(),
             step_delay: subject.step_delay(),
             timeout: subject.timeout(),
             gate: prepared.gate,
+            text: TextOverride(
+                ContractScenario::ALL
+                    .into_iter()
+                    .filter_map(|s| subject.turn_text(s).map(|t| (s, t)))
+                    .collect(),
+            ),
         };
         match run_scenario(scenario, &target).await {
             Ok(()) => reports.push(ScenarioReport::Passed(scenario)),
@@ -270,11 +333,27 @@ impl std::error::Error for ContractError {}
 /// 场景内的测试目标。
 pub struct ContractTarget<'a> {
     pub adapter: &'a dyn ProviderAdapter,
+    permission_expectation: Option<PermissionExpectation>,
     pub cwd: PathBuf,
     cancel_grace: Duration,
     step_delay: Option<Duration>,
     timeout: Duration,
     gate: Option<Arc<StreamGate>>,
+    text: TextOverride,
+}
+
+/// 各场景的用户输入覆盖（见 [`ContractSubject::turn_text`]）。
+#[derive(Debug, Default)]
+struct TextOverride(Vec<(ContractScenario, String)>);
+
+impl TextOverride {
+    fn get<'t>(&'t self, scenario: ContractScenario, default: &'t str) -> &'t str {
+        self.0
+            .iter()
+            .find(|(s, _)| *s == scenario)
+            .map(|(_, text)| text.as_str())
+            .unwrap_or(default)
+    }
 }
 
 impl ContractTarget<'_> {
@@ -307,7 +386,15 @@ async fn run_scenario(scenario: ContractScenario, target: &ContractTarget<'_>) -
         ContractScenario::Cancel => check_cancel(target).await,
         ContractScenario::Crash => check_crash_yields_failed_turn_end(target).await,
         ContractScenario::Error => check_error_path_single_turn_end(target).await,
-        ContractScenario::Permission => check_permission_flow(target).await,
+        ContractScenario::Permission => {
+            check_permission_flow(target).await?;
+            match target.permission_expectation.as_ref() {
+                Some(expectation) if !expectation.is_empty() => {
+                    check_permission_denied_has_no_side_effects(target, expectation).await
+                }
+                _ => Ok(()),
+            }
+        }
         ContractScenario::MinimalCapabilities => check_unsupported_capabilities(target).await,
         ContractScenario::WorkingDirectory => check_working_directory(target).await,
         ContractScenario::UnsupportedSteering => check_unsupported_steering(target).await,
@@ -530,7 +617,8 @@ async fn check_session_create_and_send(target: &ContractTarget<'_>) -> CheckResu
             format!("session cwd {:?} != {:?}", session.cwd(), target.cwd),
         );
     }
-    let events = send_and_collect(&mut session, "hello", target.timeout).await?;
+    let text = target.text.get(ContractScenario::Basic, "hello");
+    let events = send_and_collect(&mut session, text, target.timeout).await?;
     if !events.iter().any(|e| {
         matches!(
             e.payload(),
@@ -554,7 +642,10 @@ async fn check_streaming_increments(target: &ContractTarget<'_>) -> CheckResult 
     let mut session = target.start().await.map_err(|e| ("start_session", e.to_string()))?;
     let turn = TurnId::new();
     session
-        .send(turn, TurnInput::new("stream please"))
+        .send(
+            turn,
+            TurnInput::new(target.text.get(ContractScenario::Streaming, "stream please")),
+        )
         .await
         .map_err(|e| ("send", e.to_string()))?;
     let stream = session.subscribe();
@@ -689,7 +780,10 @@ async fn check_cancel(target: &ContractTarget<'_>) -> CheckResult {
     let mut session = target.start().await.map_err(|e| ("start_session", e.to_string()))?;
     let turn = TurnId::new();
     session
-        .send(turn, TurnInput::new("long turn"))
+        .send(
+            turn,
+            TurnInput::new(target.text.get(ContractScenario::Cancel, "long turn")),
+        )
         .await
         .map_err(|e| ("send", e.to_string()))?;
     // 给 Adapter 时间进入回合。
@@ -752,6 +846,9 @@ async fn check_error_path_single_turn_end(target: &ContractTarget<'_>) -> CheckR
 }
 
 /// 权限请求：回应前挂起，允许后继续，重复回应返回 `AlreadyDecided`。
+///
+/// 被测对象声明 [`PermissionExpectation`] 时，还会验证副作用：允许回合里命令确实执行
+/// （工具输出含预期片段、目标文件出现），拒绝回合里命令没有执行（文件不存在）。
 async fn check_permission_flow(target: &ContractTarget<'_>) -> CheckResult {
     if !target.adapter.capabilities().contains(Capability::PermissionRequests) {
         return fail(
@@ -762,7 +859,10 @@ async fn check_permission_flow(target: &ContractTarget<'_>) -> CheckResult {
     let mut session = target.start().await.map_err(|e| ("start_session", e.to_string()))?;
     let turn = TurnId::new();
     session
-        .send(turn, TurnInput::new("need permission"))
+        .send(
+            turn,
+            TurnInput::new(target.text.get(ContractScenario::Permission, "need permission")),
+        )
         .await
         .map_err(|e| ("send", e.to_string()))?;
     let request_id = {
@@ -812,6 +912,212 @@ async fn check_permission_flow(target: &ContractTarget<'_>) -> CheckResult {
             return fail(
                 "permission_expired",
                 format!("responding after turn end must fail with AlreadyDecided, got {other:?}"),
+            );
+        }
+    }
+    if let Some(expectation) = target.permission_expectation.as_ref() {
+        check_permission_side_effects(target, &events, expectation)?;
+    }
+    Ok(())
+}
+
+/// 「允许」真的执行了命令、「拒绝」真的没有执行。
+///
+/// 只接受**获批调用自己的 `Completed` 结果**：声明了 `allowed_output` 时，该片段必须出现在
+/// 一条排在 `PermissionResolved(Allow)` **之后**的 `ToolUpdate { status: Completed }` 里，
+/// 且它的 `call_id` 不能在审批之前就已经结束（否则那是另一个调用的输出）。这样
+/// 「带标记的 `ToolUpdate(Failed)`」和「与本次审批无关的早期输出」都无法让契约假通过。
+fn check_permission_side_effects(
+    target: &ContractTarget<'_>,
+    events: &[AdapterEvent],
+    expectation: &PermissionExpectation,
+) -> CheckResult {
+    if expectation.is_empty() {
+        return Ok(());
+    }
+    if let Some(expected) = &expectation.allowed_output {
+        check_approved_output(events, expected)?;
+    }
+    if let Some(path) = &expectation.allowed_path {
+        let full = target.cwd.join(path);
+        if !full.exists() {
+            return fail(
+                "permission_allowed_path",
+                format!("allowed command must create {} but it does not exist", full.display()),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// 审批请求输入里的原生调用 id（用于把结果绑回**被批准的那个调用**）。
+///
+/// Codex 的审批输入带 `item_id`（与 `item/started` 的工具条目 id 相同，已由录制确认），
+/// Claude 的审批输入是工具原始入参、没有调用 id，因此这里可能取不到。
+fn approval_call_id(input: &serde_json::Value) -> Option<&str> {
+    for key in ["item_id", "call_id", "tool_use_id"] {
+        if let Some(id) = input.get(key).and_then(serde_json::Value::as_str) {
+            return Some(id);
+        }
+    }
+    None
+}
+
+/// 获批调用的结果绑定（纯函数，便于负向对照）。
+///
+/// `expected` 必须出现在一条 `ToolUpdate { status: Completed }` 的输出里，且：
+/// - 它排在 `PermissionResolved(Allow)` 之后（审批前的输出不算「获批后执行」）；
+/// - 同一个 `call_id` 在审批前没有已经结过（那是别的调用）；
+/// - 能取到被批准调用的原生 id 时（Codex 的 `item_id`），那条走得通的 `Completed` 必须
+///   就是**这个 id**——「另一条无关调用在审批后完成并带上了标记」不算获批执行。
+pub fn check_approved_output(events: &[AdapterEvent], expected: &str) -> CheckResult {
+    let Some(resolved_at) = events.iter().position(|event| {
+        matches!(
+            event.payload(),
+            EventPayload::PermissionResolved {
+                decision: PermissionDecision::Allow,
+                ..
+            }
+        )
+    }) else {
+        return fail(
+            "permission_allowed_output",
+            "cannot bind the approved output: no PermissionResolved(allow) event",
+        );
+    };
+    // 被批准的是哪个调用：同一 `request_id` 的 PermissionRequest 携带的原生 id。
+    let EventPayload::PermissionResolved { request_id, .. } = events[resolved_at].payload() else {
+        unreachable!("resolved_at points at a PermissionResolved");
+    };
+    let approved_call = events[..resolved_at]
+        .iter()
+        .rev()
+        .find_map(|event| match event.payload() {
+            EventPayload::PermissionRequest {
+                request_id: asked,
+                input,
+                ..
+            } if asked == request_id => approval_call_id(input).map(str::to_owned),
+            _ => None,
+        });
+    let settled_before: std::collections::BTreeSet<&str> = events[..resolved_at]
+        .iter()
+        .filter_map(|event| match event.payload() {
+            EventPayload::ToolUpdate { call_id, .. } => Some(call_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    let candidates: Vec<(&str, &str)> = events[resolved_at..]
+        .iter()
+        .filter_map(|event| match event.payload() {
+            EventPayload::ToolUpdate {
+                call_id,
+                status: ToolStatus::Completed,
+                output: Some(output),
+            } if !settled_before.contains(call_id.as_str()) && output.contains(expected) => {
+                Some((call_id.as_str(), output.as_str()))
+            }
+            _ => None,
+        })
+        .collect();
+    let bound = match approved_call.as_deref() {
+        Some(approved) => candidates.iter().any(|(call_id, _)| *call_id == approved),
+        None => !candidates.is_empty(),
+    };
+    if bound {
+        return Ok(());
+    }
+    let updates: Vec<(&str, ToolStatus, Option<&str>)> = events
+        .iter()
+        .filter_map(|event| match event.payload() {
+            EventPayload::ToolUpdate {
+                call_id,
+                status,
+                output,
+            } => Some((call_id.as_str(), *status, output.as_deref())),
+            _ => None,
+        })
+        .collect();
+    fail(
+        "permission_allowed_output",
+        format!(
+            "approved command has no bound Completed result containing {expected:?} \
+             (approved call: {approved_call:?}, matching candidates: {candidates:?}); \
+             tool updates: {updates:?}"
+        ),
+    )
+}
+
+/// 拒绝路径：同一场景再跑一个回合并在请求到时拒绝；命令不得有任何副作用。
+async fn check_permission_denied_has_no_side_effects(
+    target: &ContractTarget<'_>,
+    expectation: &PermissionExpectation,
+) -> CheckResult {
+    // 允许回合的副作用可能已经落在会话目录里（同一次契约运行共用 cwd）：先清掉，
+    // 否则「拒绝后文件不存在」会被上一次的产物蒙混过去。
+    for path in [expectation.allowed_path.as_ref(), expectation.denied_path.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        let full = target.cwd.join(path);
+        if full.exists() {
+            let _ = std::fs::remove_file(&full);
+        }
+    }
+    let mut session = target.start().await.map_err(|e| ("start_session", e.to_string()))?;
+    let turn = TurnId::new();
+    session
+        .send(
+            turn,
+            TurnInput::new(target.text.get(ContractScenario::Permission, "need permission")),
+        )
+        .await
+        .map_err(|e| ("send", e.to_string()))?;
+    let request_id = {
+        let stream = session.subscribe();
+        loop {
+            let event = tokio::time::timeout(target.timeout, stream.recv())
+                .await
+                .map_err(|_| ("permission_timeout", "no PermissionRequest".to_owned()))?
+                .ok_or_else(|| ("permission_stream", "stream closed".to_owned()))?;
+            if let EventPayload::PermissionRequest { request_id, .. } = event.payload() {
+                break *request_id;
+            }
+        }
+    };
+    session
+        .respond_permission(request_id, PermissionDecision::Deny)
+        .await
+        .map_err(|e| ("respond_deny", e.to_string()))?;
+    let events = collect_turn(&mut session, turn, target.timeout).await?;
+    assert_single_turn_end(&events)?;
+    if let Some(path) = &expectation.denied_path {
+        let full = target.cwd.join(path);
+        if full.exists() {
+            return fail(
+                "permission_denied_side_effect",
+                format!(
+                    "a denied command ran anyway: {} exists (content: {:?})",
+                    full.display(),
+                    std::fs::read_to_string(&full).ok()
+                ),
+            );
+        }
+    }
+    if let Some(expected) = &expectation.allowed_output {
+        let outputs: String = events
+            .iter()
+            .filter_map(|event| match event.payload() {
+                EventPayload::ToolUpdate {
+                    output: Some(output), ..
+                } => Some(output.as_str()),
+                _ => None,
+            })
+            .collect();
+        if outputs.contains(expected.as_str()) {
+            return fail(
+                "permission_denied_output",
+                format!("a denied command reported its output anyway: {outputs:?}"),
             );
         }
     }
@@ -882,33 +1188,50 @@ async fn check_working_directory(target: &ContractTarget<'_>) -> CheckResult {
     }
     let events = send_and_collect(
         &mut session,
-        "run `pwd` in the working directory and show its output",
+        target.text.get(
+            ContractScenario::WorkingDirectory,
+            "run `pwd` in the working directory and show its output",
+        ),
         target.timeout,
     )
     .await?;
     // 只认 Agent 自己的输出：工具调用参数里出现路径不算（那是我们发出去的输入）。
     let expected = target.cwd.to_string_lossy();
-    let seen = events.iter().any(|e| match e.payload() {
-        EventPayload::TextDelta { text } => text.contains(expected.as_ref()),
-        EventPayload::ToolUpdate { output, .. } => output.as_deref().is_some_and(|o| o.contains(expected.as_ref())),
-        _ => false,
-    });
+    // 增量与工具输出都可能被切成多块，同一个工具调用也可能分多条 `ToolUpdate` 上报，
+    // 因此先按 `call_id` 合并每个工具调用的输出，再在「整段文本」或「任一工具输出」里匹配。
+    let mut text = String::new();
+    let mut by_call: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    for event in &events {
+        match event.payload() {
+            EventPayload::TextDelta { text: delta } => text.push_str(delta),
+            EventPayload::ToolUpdate {
+                call_id,
+                output: Some(output),
+                ..
+            } => by_call.entry(call_id.clone()).or_default().push_str(output),
+            _ => {}
+        }
+    }
+    let seen = text.contains(expected.as_ref()) || by_call.values().any(|output| output.contains(expected.as_ref()));
     if !seen {
         return fail(
             "working_directory",
-            format!("no event shows the session cwd {expected:?}"),
+            format!("no event shows the session cwd {expected:?} (text: {text:?}, tool outputs: {by_call:?})"),
         );
     }
     Ok(())
 }
 
 /// 未声明 steering：进行中的追加输入必须返回 `unsupported`，且不能产生伪装的插入事件。
+///
+/// 以**会话**声明的能力为准：能力可能依赖与 Agent 的握手结果（例如按 CLI 版本声明
+/// steering），Adapter 在建立会话前未必知道。
 async fn check_unsupported_steering(target: &ContractTarget<'_>) -> CheckResult {
-    if target.adapter.capabilities().contains(Capability::Steering) {
-        // 声明了 steering 的 Adapter 走真实插入路径，不在本场景断言 unsupported。
+    let mut session = target.start().await.map_err(|e| ("start_session", e.to_string()))?;
+    if session.supports(Capability::Steering) {
+        // 声明了 steering 的会话走真实插入路径，不在本场景断言 unsupported。
         return Ok(());
     }
-    let mut session = target.start().await.map_err(|e| ("start_session", e.to_string()))?;
     let turn = TurnId::new();
     session
         .send(turn, TurnInput::new("long turn"))
@@ -930,16 +1253,39 @@ async fn check_unsupported_steering(target: &ContractTarget<'_>) -> CheckResult 
     Ok(())
 }
 
-/// 声明了 steering：输入被真正交付给 Agent（后续输出反映内容），回合不匹配时报结构化错误。
-async fn check_steering(target: &ContractTarget<'_>) -> CheckResult {
-    if !target.adapter.capabilities().contains(Capability::Steering) {
-        // 未声明 steering 的 Adapter 由 UnsupportedSteering 场景覆盖。
+/// steering 交付判定（纯函数，便于负向对照）。
+///
+/// `token` 是本次 steer 现生成的一次性口令，随输入一起发给 Agent。判定规则：
+/// - 提交**之后**的输出里出现该口令 ⇒ 交付成功（真正回显输入的 Agent 无论何时回显都算）；
+/// - 只在提交**之前**出现、提交之后没有 ⇒ 失败。那不是本次输入的交付：口令在设计上
+///   只可能出现在真收到它的输出里，所以这种情况只说明「Agent 自己吐了别的字符串」或者
+///   「先前的输出恰好被读到了」。把这种情形算作成功就是假通过。
+pub fn check_steered_text(before: &str, after: &str, token: &str) -> CheckResult {
+    if after.contains(token) {
         return Ok(());
     }
+    fail(
+        "steering_delivered",
+        format!(
+            "steered input never showed up in output produced after the steer \
+             (input was not actually delivered): token={token:?} before={before:?} after={after:?}"
+        ),
+    )
+}
+
+/// 声明了 steering：输入被真正交付给 Agent（后续输出反映内容），回合不匹配时报结构化错误。
+async fn check_steering(target: &ContractTarget<'_>) -> CheckResult {
     let mut session = target.start().await.map_err(|e| ("start_session", e.to_string()))?;
+    if !session.supports(Capability::Steering) {
+        // 未声明 steering 的会话由 UnsupportedSteering 场景覆盖。
+        return Ok(());
+    }
     let turn = TurnId::new();
     session
-        .send(turn, TurnInput::new("first"))
+        .send(
+            turn,
+            TurnInput::new(target.text.get(ContractScenario::Steering, "first")),
+        )
         .await
         .map_err(|e| ("send", e.to_string()))?;
 
@@ -959,24 +1305,70 @@ async fn check_steering(target: &ContractTarget<'_>) -> CheckResult {
         }
     }
 
-    // 正确的回合：输入被接受，并在后续输出中真正体现。
+    // 正确的回合：输入被接受，并在 steer **提交之后**的输出中真正体现。
+    //
+    // 标记是**每次现生成的一次性口令**，随 `turn/steer` 一起发送。这样「提交前 vs 提交后」
+    // 的时间边界不再影响结论：口令在设计上只可能出现在真的收到过它的输出里，所以
+    // 「Agent 在回包前就吐出标记、回包后什么都没做」不再能假通过（它吐的是别的字符串），
+    // 而真正回显输入的 Agent 无论在回包前后回显，都算交付成功。
+    //
+    // 提交前的队列仍要抽干：一是证明回合确实还在运行（否则「回合早就结束了」会被当成
+    // 交付成功），二是积压大到无法判定时直接失败，而不是降级。
+    let token = format!("regia-steer-{}", turn.0);
+    let mut before = Vec::new();
+    let backlog_limit = 8192;
+    loop {
+        match tokio::time::timeout(Duration::ZERO, session.subscribe().recv()).await {
+            Ok(Some(event)) => {
+                let ended = matches!(event.payload(), EventPayload::TurnEnd { .. });
+                before.push(event);
+                if ended {
+                    return fail(
+                        "steering_turn_too_short",
+                        "turn ended before steering arrived; the turn must still be running",
+                    );
+                }
+                if before.len() >= backlog_limit {
+                    return fail(
+                        "steering_backlog_too_large",
+                        format!(
+                            "more than {backlog_limit} events were already queued when the steer \
+                             completed; a submission boundary cannot be established"
+                        ),
+                    );
+                }
+            }
+            Ok(None) => return fail("steering_closed", "stream closed before steering"),
+            Err(_) => break,
+        }
+    }
     session
-        .steer(turn, TurnInput::new("steer-marker"))
+        .steer(turn, TurnInput::new(token.clone()))
         .await
         .map_err(|e| ("steer", e.to_string()))?;
-    let events = collect_turn(&mut session, turn, target.timeout).await?;
+    // 提交已完成：之后读到的事件都是候选的「提交后输出」。
+    //
+    // 提交前已经把队列抽空（旧积压、旧标记都在 `before` 里），所以提交后第一个事件才是
+    // 可采信的边界，不存在「第 N 条之后的旧积压被当成提交后输出」这条绕过。
+    // 总时长有上限：Agent 可能持续产生事件（例如反复调用 sleep 工具），只按「两条事件
+    // 之间的间隔」计时会永远不结束。
+    let after = tokio::time::timeout(target.timeout, collect_turn(&mut session, turn, target.timeout))
+        .await
+        .map_err(|_| {
+            (
+                "steering_timeout",
+                format!("turn did not finish within {:?} after steering", target.timeout),
+            )
+        })??;
+    // 增量边界由 Provider 决定（真实 CLI 会把词切成任意片段），因此必须把 steer 之后的
+    // 整段文本拼起来再找标记，不能要求单个增量包含完整标记。
+    let pre_steer: String = deltas(&before);
+    let post_steer = deltas(&after);
+    let mut events = before;
+    events.extend(after);
     assert_turn_attribution(&events, turn)?;
     assert_single_turn_end(&events)?;
-    let echoed = events.iter().any(|e| match e.payload() {
-        EventPayload::TextDelta { text } => text.contains("steer-marker"),
-        _ => false,
-    });
-    if !echoed {
-        return fail(
-            "steering_delivered",
-            "steered input never showed up in turn output (input was not actually delivered)",
-        );
-    }
+    check_steered_text(&pre_steer, &post_steer, &token)?;
     if events.iter().any(|e| {
         matches!(
             e.payload(),
@@ -1002,6 +1394,17 @@ async fn check_steering(target: &ContractTarget<'_>) -> CheckResult {
     Ok(())
 }
 
+/// 一组事件里的全部文本增量拼接（增量边界由 Provider 决定）。
+fn deltas(events: &[AdapterEvent]) -> String {
+    events
+        .iter()
+        .filter_map(|event| match event.payload() {
+            EventPayload::TextDelta { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
 /// 首轮输出后才分配原生会话 id：会话级事件携带 id，且可用它恢复同一会话。
 async fn check_native_assignment(target: &ContractTarget<'_>) -> CheckResult {
     if !target.adapter.capabilities().contains(Capability::Resume) {
@@ -1010,7 +1413,10 @@ async fn check_native_assignment(target: &ContractTarget<'_>) -> CheckResult {
     let mut session = target.start().await.map_err(|e| ("start_session", e.to_string()))?;
     let turn = TurnId::new();
     session
-        .send(turn, TurnInput::new("hello"))
+        .send(
+            turn,
+            TurnInput::new(target.text.get(ContractScenario::NativeAssignment, "hello")),
+        )
         .await
         .map_err(|e| ("send", e.to_string()))?;
     let events = collect_turn(&mut session, turn, target.timeout).await?;
@@ -1065,7 +1471,12 @@ async fn check_native_assignment(target: &ContractTarget<'_>) -> CheckResult {
     if resumed.native_session_id().as_ref() != Some(&assigned) {
         return fail("resume_id", "resumed session did not keep the native id");
     }
-    send_and_collect(&mut resumed, "continue", target.timeout).await?;
+    send_and_collect(
+        &mut resumed,
+        target.text.get(ContractScenario::NativeAssignment, "continue"),
+        target.timeout,
+    )
+    .await?;
     Ok(())
 }
 

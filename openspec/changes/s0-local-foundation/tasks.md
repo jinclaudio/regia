@@ -27,10 +27,10 @@
 
 ## 5. Claude Code 与 Codex Adapter
 
-- [ ] 5.1 Claude Code：stream-json 双向会话、多回合、增量文本与工具事件映射；验证录制 fixtures 的离线解析测试与 `REGIA_LIVE=1` 实测
-- [ ] 5.2 Claude Code：权限请求通路（D5 二选一并记录）、取消、`--resume` 恢复；验证契约套件 live 运行通过
-- [ ] 5.3 Codex：基于 0.169.0 JSON schema 生成类型，App Server 握手、线程、回合、事件映射；验证 fixtures 离线测试与 live 测试
-- [ ] 5.4 Codex：审批透传、interrupt、steering 能力探测、线程恢复；验证契约套件 live 运行通过
+- [x] 5.1 Claude Code：stream-json 双向会话、多回合、增量文本与工具事件映射；验证录制 fixtures 的离线解析测试与 `REGIA_LIVE=1` 实测
+- [x] 5.2 Claude Code：权限请求通路（D5 二选一并记录）、取消、`--resume` 恢复；验证契约套件 live 运行通过
+- [x] 5.3 Codex：按 0.169.0 JSON schema 手写 App Server 消息类型（不做代码生成）；用已提交的 `schemas/codex-0.169.0` 快照做**逐消息**离线校验（每种收/发消息至少一个样本，校验必填键；缺录制的消息用快照合成样本或脚本 App Server 生成，并标注来源），握手、线程、回合、事件映射；验证 fixtures 离线测试与 live 测试。离线门禁逐条覆盖 **入站通知 + 服务端请求 + 出站请求 + 全部 RPC 响应**（握手、`thread/start|resume`、`turn/start|steer|interrupt`），缺 schema 节点或某条消息没有样本都直接失败，必填键校验带「删掉字段必须失败」的负向对照
+- [x] 5.4 Codex：审批透传、interrupt、steering 能力探测、线程恢复；验证契约套件 live 运行通过。审批撤回（`serverRequest/resolved` 与中断回执两条路径）后立即失效、`Cancelled` 须同时拿到中断回执与 `interrupted` 终态、逐块输出增量与正文条目在崩溃前保留为原生帧、被拒绝的服务端请求保留回合归属、`NativeSessionAssigned` 保留原始响应信封；均有脚本 App Server 回归测试与负向对照
 - [ ] 5.5 编写 `docs/providers.md`（版本、能力矩阵、已知差异）；验证与能力声明代码一致
 
 ## 6. Core 与 daemon

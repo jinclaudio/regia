@@ -26,6 +26,8 @@
 
 pub mod adapter;
 mod capabilities;
+pub mod claude;
+pub mod codex;
 mod context;
 pub mod contract;
 mod error;
