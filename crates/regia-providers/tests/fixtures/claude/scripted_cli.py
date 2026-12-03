@@ -33,7 +33,9 @@ Frame shorthands (all other objects are emitted verbatim as output frames):
     {"$crash": 1}                   -> exit immediately with the given status
     {"$tool_result": {"id": ..., "content": ..., "is_error": false}}
                                     -> user frame carrying a tool_result
-    {"$close_stdin": true}          -> stop reading stdin, keep it open (writes still succeed)
+    {"$close_stdin": true}          -> stop reading stdin, keep it open (writes still succeed);
+                                       this is a barrier: no interrupt is ever acknowledged
+                                       once it has run, including one read just before it
     {"$shutdown_stdin": true}       -> close our stdin read end (adapter writes fail)
     {"$ask_then_shutdown": {...}}   -> emit a can_use_tool ask, close stdin, mark it
     {"$ignore_interrupt_until_exit": true}
@@ -98,6 +100,11 @@ STOP_READING = threading.Event()
 # Set when the reader thread must release the stdin descriptor entirely, so closing it
 # is not defeated by a thread still parked inside `select`/`read`.
 STOP_READER = threading.Event()
+# Set while the reader thread is parked between polls (or has stopped for good). `$close_stdin`
+# waits on it before draining, so "we stopped reading" is a real barrier: no interrupt read
+# *before* the barrier can leak into the turn and be acknowledged afterwards.
+READER_IDLE = threading.Event()
+READER_IDLE.set()
 READER = None
 # Ask id -> answered behavior ("allow" / "deny") and the id of the ask currently waiting.
 answers = {}
@@ -227,14 +234,17 @@ def main():
                 # Stop reading but keep the OS pipe open: writes succeed (no EPIPE), they
                 # are simply never consumed. Tests use this when they need the reader to
                 # be idle without perturbing the write path.
+                READER_IDLE.set()
                 time.sleep(0.05)
                 continue
+            READER_IDLE.clear()
             try:
                 readable, _, _ = select.select([sys.stdin.fileno()], [], [], 0.02)
             except (OSError, ValueError):
                 # The descriptor was closed by `$shutdown_stdin` under us.
                 break
             if not readable:
+                READER_IDLE.set()
                 continue
             try:
                 chunk = os.read(sys.stdin.fileno(), 65536)
@@ -253,6 +263,7 @@ def main():
                 except json.JSONDecodeError:
                     continue
         closed.set()
+        READER_IDLE.set()
 
     global READER
     READER = threading.Thread(target=reader, daemon=True)
@@ -429,8 +440,10 @@ def drain_controls(inbox, ignore=False, ack=True):
         if message.get("type") != "control_request":
             continue
         if message.get("request", {}).get("subtype") == "interrupt":
-            if ignore:
-                # Unacknowledged on purpose: no confirmation is possible.
+            if ignore or STOP_READING.is_set():
+                # Unacknowledged on purpose: no confirmation is possible. Once the reader
+                # has stopped (`$close_stdin`), a real CLI cannot process an interrupt
+                # either, so a frame the reader happened to pick up must not be acked.
                 continue
             if ack:
                 acknowledge(message)
@@ -450,7 +463,14 @@ def emit_frame(frame, inbox, asks):
         # Pause reading without closing the pipe: writes still succeed, so a *review
         # request that is never answered* is the only way to stall the turn. To make
         # writes fail instead, close the underlying descriptor.
+        #
+        # Make it a barrier: wait until the reader thread has actually left `select`. Frames it
+        # read before this point stay queued, but `drain_controls` refuses to acknowledge an
+        # interrupt once `STOP_READING` is set, so a frame read in the same 20 ms poll cannot
+        # be mistaken for a confirmation. That is the "CLI answered although it stopped
+        # reading" race this flag must rule out.
         STOP_READING.set()
+        READER_IDLE.wait(timeout=1.0)
         return asks
     if "$marker" in frame:
         # Observable marker for tests: a normal text delta with a known payload.

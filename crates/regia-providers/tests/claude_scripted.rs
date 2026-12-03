@@ -7,7 +7,7 @@
 use regia_providers::claude::ClaudeAdapter;
 use regia_providers::claude::wire::PROVIDER_ID;
 use regia_providers::contract::{ContractScenario, ContractSubject, PreparedSubject, ScenarioReport, run_contract};
-use regia_providers::{Capabilities, Capability, ProviderAdapter};
+use regia_providers::{Capabilities, Capability, ProviderAdapter, ProviderError};
 use serde_json::json;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -192,7 +192,20 @@ async fn probe_reports_scripted_version() {
     std::fs::write(&stub, "#!/bin/sh\necho '9.9.9 (stub)'\n").expect("write stub");
     std::fs::set_permissions(&stub, std::os::unix::fs::PermissionsExt::from_mode(0o755)).expect("chmod");
     let adapter = ClaudeAdapter::with_program(&stub);
-    let version = ProviderAdapter::probe(&adapter).await.expect("probe");
+    // 刚写完的可执行文件在某些内核/文件系统上会短暂返回 `Text file busy`（写入者的
+    // 描述符尚未完全释放，尤其是测试二进制并发 fork 时）。这是环境瞬态，不是探针错误：
+    // 有界重试，绝不把 ETXTBSY 当成 Adapter 的失败。
+    let mut attempts = 0;
+    let version = loop {
+        match ProviderAdapter::probe(&adapter).await {
+            Ok(version) => break version,
+            Err(ProviderError::Unavailable { detail }) if detail.contains("Text file busy") && attempts < 20 => {
+                attempts += 1;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(error) => panic!("probe: {error:?}"),
+        }
+    };
     assert_eq!(version.as_deref(), Some("9.9.9 (stub)"));
 }
 
@@ -568,8 +581,9 @@ mod regressions {
             json!([
                 {
                     "match": "stall",
-                    // 停顿读取：interrupt 不会回执，也不会产生 result。
-                    "frames": [{"$delta": "a"}, {"$close_stdin": true}, {"$sleep": 60_000}]
+                    // 先停止读取再发可观测增量：测试等到 "a" 才发 cancel，此时 stdin 必已停读，
+                    // interrupt 不会被回执。首帧 init 早于这两个帧，不能用作就绪信号。
+                    "frames": [{"$close_stdin": true}, {"$delta": "a"}, {"$sleep": 60_000}]
                 },
                 {"match": "never", "frames": [{"$delta": "never"}]}
             ]),
@@ -581,10 +595,19 @@ mod regressions {
         let mut stream = session.take_stream().expect("stream");
         let turn = TurnId::new();
         session.send(turn, TurnInput::new("stall")).await.expect("send");
-        let _first = tokio::time::timeout(WAIT, stream.recv())
-            .await
-            .expect("first event")
-            .expect("stream open");
+        // 就绪信号必须是 `$close_stdin` **之后**发出的帧：脚本在 init 之后、处理
+        // `$close_stdin` 之前仍会读 stdin（并在下一个帧边界回执 interrupt）。只等 init
+        // 就调用 cancel_turn 会让 interrupt 赶在停读前到达、被正常回执并产生 abort 结果，
+        // 于是 `cancel_turn` 合理地返回 Ok——那是脚本时序问题，不是适配器违约。
+        loop {
+            let event = tokio::time::timeout(WAIT, stream.recv())
+                .await
+                .expect("readiness marker within timeout")
+                .expect("stream open");
+            if matches!(event.payload(), EventPayload::TextDelta { text } if text == "a") {
+                break;
+            }
+        }
 
         // 适配层的确认上限是 20s；这里给 45s 的总预算，确保它自己先收尾。
         let started = std::time::Instant::now();
@@ -1527,6 +1550,86 @@ mod regressions {
         ] {
             assert!(text.contains(capability), "scripted CLI lost {capability}");
         }
+    }
+
+    /// `$close_stdin` 必须是同步屏障：停读之后到达的 interrupt 永远不被回执。
+    ///
+    /// 这是 `unconfirmed_cancel_*` 的前提。reader 线程在 20 ms 轮询里可能已经把
+    /// interrupt 读进队列，若脚本随后仍在帧边界 `drain_controls`，就会「停读后还回执」，
+    /// 测试得到的 `Ok(())` 便属于伪造回执。这里直接驱动脚本验证该语义。
+    #[test]
+    fn scripted_cli_never_acknowledges_an_interrupt_after_close_stdin() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::process::{Command, Stdio};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = dir.path().join("script.json");
+        std::fs::write(
+            &script,
+            json!([{
+                "match": "stall",
+                "frames": [{"$close_stdin": true}, {"$delta": "a"}, {"$sleep": 800}]
+            }])
+            .to_string(),
+        )
+        .expect("write script");
+
+        let mut child = Command::new("python3")
+            .arg(scripted_cli())
+            .arg("--script")
+            .arg(&script)
+            .current_dir(dir.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn scripted CLI");
+        let mut stdin = child.stdin.take().expect("stdin");
+        stdin
+            .write_all(b"{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"stall\"}}\n")
+            .expect("send prompt");
+        stdin.flush().expect("flush");
+
+        let stdout = child.stdout.take().expect("stdout");
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        // 等到 `$close_stdin` **之后**的增量：此刻停读屏障已经完成。
+        loop {
+            line.clear();
+            assert!(reader.read_line(&mut line).expect("read") > 0, "script exited early");
+            if line.contains("\"text\": \"a\"") || line.contains("\"text\":\"a\"") {
+                break;
+            }
+        }
+
+        stdin
+            .write_all(
+                b"{\"type\":\"control_request\",\"request_id\":\"irq-1\",\"request\":{\"subtype\":\"interrupt\"}}\n",
+            )
+            .expect("send interrupt");
+        stdin.flush().expect("flush");
+
+        // 读到本回合的 result 为止：期间不得出现针对 irq-1 的回执。
+        let mut frames = Vec::new();
+        loop {
+            line.clear();
+            assert!(reader.read_line(&mut line).expect("read") > 0, "script exited early");
+            frames.push(line.clone());
+            if line.contains("\"type\": \"result\"") || line.contains("\"type\":\"result\"") {
+                break;
+            }
+        }
+        let all = frames.join("");
+        assert!(
+            !all.contains("irq-1"),
+            "a script that stopped reading must never acknowledge the interrupt: {all}"
+        );
+        assert!(
+            !all.contains("control_response"),
+            "no control response may follow close_stdin: {all}"
+        );
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     /// 负向对照（审查 #6/D）：脚本 CLI 只接受显式的 `allow` / `deny`。
