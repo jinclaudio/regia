@@ -1,0 +1,146 @@
+//! 方法名与参数/结果类型。命名规则 `noun.verb`。
+
+use crate::ProtocolVersion;
+use crate::event::{EventEnvelope, PermissionDecision};
+use crate::ids::{CommandId, HostId, PermissionRequestId, ThreadId, TurnId};
+use serde::{Deserialize, Serialize};
+
+pub const HELLO: &str = "hello";
+pub const THREAD_CREATE: &str = "thread.create";
+pub const THREAD_LIST: &str = "thread.list";
+pub const THREAD_GET: &str = "thread.get";
+pub const THREAD_SEND: &str = "thread.send";
+pub const TURN_CANCEL: &str = "turn.cancel";
+pub const PERMISSION_RESPOND: &str = "permission.respond";
+pub const EVENTS_SUBSCRIBE: &str = "events.subscribe";
+pub const EVENTS_PAGE: &str = "events.page";
+pub const PROVIDER_LIST: &str = "provider.list";
+pub const DAEMON_STATUS: &str = "daemon.status";
+pub const DAEMON_SHUTDOWN: &str = "daemon.shutdown";
+
+/// daemon → 客户端通知。
+pub const NOTIFY_EVENT: &str = "event";
+pub const NOTIFY_LAGGED: &str = "lagged";
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HelloParams {
+    pub protocol: ProtocolVersion,
+    pub client_name: String,
+    pub client_version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HelloResult {
+    pub protocol: ProtocolVersion,
+    pub daemon_version: String,
+    pub host_id: HostId,
+    pub capabilities: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadStatus {
+    Idle,
+    Running,
+    WaitingPermission,
+    Interrupted,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ThreadInfo {
+    pub thread_id: ThreadId,
+    pub provider: String,
+    pub cwd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub status: ThreadStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_turn: Option<TurnId>,
+    pub created_ms: i64,
+    pub last_activity_ms: i64,
+    pub last_thread_seq: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ThreadCreateParams {
+    pub command_id: CommandId,
+    pub provider: String,
+    pub cwd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ThreadRef {
+    pub thread_id: ThreadId,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ThreadSendParams {
+    pub command_id: CommandId,
+    pub thread_id: ThreadId,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ThreadSendResult {
+    pub turn_id: TurnId,
+    /// true 表示作为 steering 插入了正在进行的回合。
+    pub steered: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TurnCancelParams {
+    pub command_id: CommandId,
+    pub thread_id: ThreadId,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PermissionRespondParams {
+    pub command_id: CommandId,
+    pub request_id: PermissionRequestId,
+    pub decision: PermissionDecision,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EventsSubscribeParams {
+    /// 从该 host_seq 之后开始补发；None 表示只要实时事件。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_host_seq: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EventsPageParams {
+    pub thread_id: ThreadId,
+    /// 闭区间起点（thread_seq）。
+    pub from_seq: u64,
+    pub limit: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EventsPage {
+    pub events: Vec<EventEnvelope>,
+    pub has_more: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProviderInfo {
+    pub id: String,
+    pub available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    pub capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DaemonStatus {
+    pub host_id: HostId,
+    pub daemon_version: String,
+    pub pid: u32,
+    pub started_ms: i64,
+    pub last_host_seq: u64,
+    pub running_threads: u32,
+}

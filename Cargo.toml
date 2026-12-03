@@ -1,0 +1,46 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+# regia-desktop 需要 GPUI 系统库（xkbcommon、wayland、vulkan、fontconfig 等），不放入默认构建
+default-members = [
+    "crates/regia-protocol",
+    "crates/regia-storage",
+    "crates/regia-providers",
+    "crates/regia-core",
+    "crates/regia-daemon",
+    "crates/regia-client",
+    "crates/regia-cli",
+]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.90"
+license = "Apache-2.0"
+repository = "https://github.com/OWNER/regia"
+
+[workspace.dependencies]
+regia-protocol = { path = "crates/regia-protocol" }
+regia-storage = { path = "crates/regia-storage" }
+regia-providers = { path = "crates/regia-providers" }
+regia-core = { path = "crates/regia-core" }
+regia-client = { path = "crates/regia-client" }
+
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v7", "serde"] }
+insta = { version = "1", features = ["json"] }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.dev]
+debug = "line-tables-only"

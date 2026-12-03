@@ -1,0 +1,25 @@
+schema: spec-driven
+
+context: |
+  Language: zh-CN
+  All artifacts must be written in zh-CN.
+  Keep OpenSpec structural headings and SHALL/MUST keywords in English.
+
+  Project: Regia（代号；PRD 中暂称 Agent Workspace）。产品需求以仓库根目录 PRODUCT.md（v0.6）为准。
+  定位：个人 IT 咨询用的 local-first 多 Coding Agent 工作台；开源；作者即产品负责人、开发者与唯一用户。
+  技术栈：Rust（edition 2024）+ Tokio；桌面 GPUI；SQLite（rusqlite，WAL）；远程终端与进程托管使用 herdr-core（hc）。
+  关键原则：
+  - 编排层不做权限管理，Agent 能做什么由其原生权限模式决定；编排层只透传原生权限请求。
+  - 防失控而非防越权：递归深度、并发、超时上限。
+  - 不同 Client（客户）之间的上下文、历史、产物默认不互相引用。
+  - daemon 与协议不含自然语言文案：错误使用稳定错误码 + 结构化参数，由客户端本地化（i18n：zh-CN + en）。
+  - GPUI 不依赖具体 Provider 协议；Core 不依赖 GPUI。
+  路线节点：S0 本地基础 → S1 多 Host 工作台 → S2 编排闭环 → S3 工程化 → S4 账号 → S5 扩展。
+  每个路线节点对应一个 OpenSpec change：s0-local-foundation、s1-multi-host-workspace、s2-orchestration-loop、s3-engineering-review、s4-account-manager、s5-extensions。
+
+rules:
+  tasks:
+    - 每个任务写明验证方式（测试、命令或可观察行为）
+    - 测试与文档随所在任务组一起交付，不集中到最后
+  design:
+    - 与 PRODUCT.md 冲突时明确指出，不静默偏离

@@ -1,0 +1,17 @@
+[package]
+name = "regia-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+regia-protocol.workspace = true
+regia-storage.workspace = true
+regia-providers.workspace = true
+anyhow.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true
