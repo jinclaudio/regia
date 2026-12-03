@@ -92,6 +92,17 @@
 - **WHEN** 已有写任务运行时，用户提交一个标注为只读的运行
 - **THEN** 该运行立即开始，不排队
 
+### Requirement: 本地运行的 Agent 作用于客户 Host 时使用客户账号
+当 Agent 在本地运行但作用于客户 Host 的 Workspace（`herdr_core` 的本地原生 Agent、`ssh_only`）时，系统 SHALL 只使用该 Client 专属的 Agent 配置目录（Claude Code 的 CLAUDE_CONFIG_DIR、Codex 的 CODEX_HOME，按 Client 与 Provider 各一个，由用户自行登录客户账号）启动 Agent，并清除继承的 Provider API Key 环境变量；MUST NOT 回退到用户的全局登录状态或其他 Client 的配置目录。未配置或未登录时 MUST 拒绝启动并返回 `client_account_required`。用户若想在客户工作中使用自己的账号，须自行在该 Client 的配置目录中登录，系统不做判断。
+
+#### Scenario: 客户账号未配置
+- **WHEN** 用户在某客户的 `ssh_only` Workspace 新建 Codex 会话，而该 Client 尚未配置 Codex 配置目录
+- **THEN** 系统拒绝启动并返回 `client_account_required`，不使用用户全局登录的 Codex
+
+#### Scenario: 使用客户配置目录启动
+- **WHEN** 该 Client 已配置并登录 Claude Code 配置目录，用户在其 `herdr_core` Workspace 启动本地 Claude Code 会话
+- **THEN** Agent 进程的 CLAUDE_CONFIG_DIR 指向该 Client 的目录，环境中不含继承的 API Key
+
 ### Requirement: 所有模式不额外确认写操作
 所有连接模式下，写操作 SHALL 只按 Agent 自身的原生权限模式执行；编排层与连接层 MUST NOT 增加额外的确认或拦截。
 

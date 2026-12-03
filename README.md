@@ -26,8 +26,10 @@ openspec list          # 查看各节点进度
 桌面客户端 `regia-desktop` 需要 GPUI 的系统库（Debian/Ubuntu）：
 
 ```sh
-sudo apt install libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev \
-  libxcb1-dev libfontconfig-dev libfreetype-dev libssl-dev
+# 依据 gpui-kit 的 script/install-linux.sh（Ubuntu 24.04）
+sudo apt install -y gcc g++ clang libfontconfig-dev libwayland-dev \
+  libwebkit2gtk-4.1-dev libxkbcommon-x11-dev libx11-xcb-dev \
+  libssl-dev libzstd-dev libasound2-dev vulkan-validationlayers libvulkan1
 cargo build -p regia-desktop
 ```
 

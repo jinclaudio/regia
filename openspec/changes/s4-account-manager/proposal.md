@@ -8,7 +8,7 @@
 
 - 每个 Host 的 daemon 持有本地账号注册表：每个 Provider（首版 Claude Code、Codex）可有多个 Account Profile，支持添加、独立授权、重命名、退出、删除、重新授权、查看身份。
 - 每个 Profile 使用独立配置目录（Claude Code 的 CLAUDE_CONFIG_DIR、Codex 的 CODEX_HOME），按进程注入环境变量并清理可能覆盖身份的继承 API Key 变量；不修改全局登录状态。
-- 账号归属：本地 Host 的 Profile 为作者账号；客户 Host 的 Profile 只在该 Host 上登录和使用，不跨 Host 复制凭据。
+- 账号归属：本地 Host 的 Profile 为作者账号；客户 Host 的 Profile 只在该 Host 上登录和使用，不跨 Host 复制凭据；本地运行却作用于客户 Host 的 Agent 只用归属该 Client 的本地 Profile（客户账号），不回退到作者账号。
 - 账号选择优先级：显式会话选择 > Workspace 默认 > Host Provider 默认；会话绑定账号后不随默认值变化。
 - 额度追踪：按 Profile 记录 QuotaSnapshot（来源、窗口、已用百分比、重置时间、观察时间），未知显示 Unknown、过期显示 Stale；不用 token 数估算订阅额度、不发 prompt 探测；刷新下限每 Profile 5 分钟，429 遵循 Retry-After。
 - Accounts Dashboard 与状态栏账号显示。

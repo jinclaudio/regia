@@ -51,5 +51,5 @@
 
 - 额度不足"暂停任务"在 PRD 05 状态机中无对应状态 → 新增 waiting_quota（决策 7）。
 - needs_attention 不在 PRD 任务状态中 → 定义为 Thread 标记（决策 8）。
-- PRD 06B"客户 Host 仅客户账号"未覆盖纯 SSH / herdr-core 模式下在本地运行的 Agent → 本设计规定其使用本地 Profile（见 account-profiles spec），即本地账号会作用于客户服务器上的文件。
+- PRD 06B"客户 Host 仅客户账号"未覆盖纯 SSH / herdr-core 模式下在本地运行的 Agent → 用户决定（2026-12-03）：一律使用客户账号。本地 Profile 增加 owner（self / client_id），此类 Agent 只能用 owner 为该 Client 的 Profile，不回退全局登录；用户想用自己的账号时自行在该 Client 的 Profile 中登录。
 - "Host Provider 默认"在 PRD 实体中无字段 → 决策 3。

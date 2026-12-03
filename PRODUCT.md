@@ -272,7 +272,7 @@ P0 支持多 Host 并行连接、切换，以及各 Host 内独立编排。自�
 
 ### 账号归属
 - **本地 Host**：作者自己的多个 Claude Code / Codex 账号。
-- **客户 Host**：客户自己的账号，只在该 Host 上登录和使用，属于该客户的隔离域；不从本地复制凭据到远程，也不反向复制。
+- **客户 Host**：客户自己的账号，只在该 Host 上登录和使用，属于该客户的隔离域；不从本地复制凭据到远程，也不反向复制。 本地运行但作用于客户 Host 的 Agent（herdr-core 本地 Agent、纯 SSH）同样只用该客户的账号（Client 专属配置目录），不回退到作者账号；需要用自己的账号时由用户自行在该目录登录。
 
 ### 产品需求
 - 每个 Provider 支持多个 Account Profile（首版 Claude Code、Codex）：添加、独立授权、重命名、退出、删除、重新授权、查看身份；不影响其他账号的运行进程。
@@ -347,7 +347,7 @@ P0 支持多 Host 并行连接、切换，以及各 Host 内独立编排。自�
 **待决定：** 产品名称；开源许可证；GPUI 组件库选型；Amp 是否提前；跨 Host 自动委派语义；手机端框架（P2 时再定）。
 
 **需要核实的引用（v0.5 中出现、尚未打开确认）：**
-- GPUI 组件库地址：v0.5 写作 `longbridge/gpui-kit`，可能实际为 `longbridge/gpui-component`
+- GPUI 组件库：已确认为 [longbridge/gpui-kit](https://github.com/longbridge/gpui-kit)（crate `gpui-kit` 0.12，包含原 gpui-component），自带 AI skill，见 S0 design D8。
 - Codex App Server 文档地址 `learn.chatgpt.com/docs/app-server`
 - `anthropics/claude-code/issues/89993`
 

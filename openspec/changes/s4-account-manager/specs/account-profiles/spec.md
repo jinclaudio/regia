@@ -36,11 +36,15 @@
 - **THEN** Agent 进程环境中不含该继承变量，身份为所选 Profile
 
 ### Requirement: 账号归属于 Host
-Profile SHALL 只在其 host_id 对应的 Host 上使用；客户 Host 上的 Profile 属于该 Host 所在客户的隔离域。系统 MUST NOT 将凭据或配置目录从本地复制到远程 Host，也 MUST NOT 反向复制；Agent 在本地运行的连接模式（herdr-core 模式下的本地 Agent、纯 SSH）只能使用本地 Host 的 Profile。
+Profile SHALL 只在其 host_id 对应的 Host 上使用；客户 Host 上的 Profile 属于该 Host 所在客户的隔离域。系统 MUST NOT 将凭据或配置目录从本地复制到远程 Host，也 MUST NOT 反向复制；本地 Host 的 Profile SHALL 带归属 owner（`self` 或某个 client_id）。Agent 在本地运行但作用于客户 Host 的连接模式（herdr-core 模式下的本地 Agent、纯 SSH）MUST 只使用 owner 为该 Client 的本地 Profile（由用户自行登录客户账号，承接 S1 的 Client 专属配置目录），MUST NOT 使用 owner 为 `self` 或其他 Client 的 Profile，也 MUST NOT 回退到全局登录状态；无可用 Profile 时返回 `client_account_required`。
 
 #### Scenario: 客户 Host 账号独立管理
 - **WHEN** 用户在客户 Host 上添加并登录一个 Claude Code Profile
 - **THEN** 该 Profile 只出现在该 Host 的注册表中，本地 Host 与其他客户 Host 的会话无法选择它
+
+#### Scenario: 本地运行的客户工作只用客户 Profile
+- **WHEN** 用户在客户 C 的 `ssh_only` Workspace 新建 Claude Code 会话，本地有 owner=self 的 Profile 但没有 owner=C 的 Profile
+- **THEN** daemon 拒绝并返回 `client_account_required`，不使用 owner=self 的 Profile
 
 #### Scenario: 拒绝跨 Host 使用
 - **WHEN** 客户端请求在 Host A 上以 Host B 的 Profile 启动会话
@@ -54,8 +58,12 @@ Profile SHALL 只在其 host_id 对应的 Host 上使用；客户 Host 上的 Pr
 - **THEN** 该会话后续的 turn 仍使用账号 A，新建会话使用账号 B
 
 #### Scenario: 无任何默认
-- **WHEN** 三级都没有可用 Profile
+- **WHEN** 本地 Host 上非客户 Workspace 的三级都没有可用 Profile
 - **THEN** 系统使用 Agent 的现有全局登录状态启动，并在会话中标记账号为未管理
+
+#### Scenario: 客户工作无默认时不回退全局登录
+- **WHEN** 作用于客户 Host 的本地运行会话三级都没有 owner 为该 Client 的 Profile
+- **THEN** 系统拒绝并返回 `client_account_required`
 
 ### Requirement: 凭据不进入系统存储与通道
 系统 SHALL NOT 在 SQLite、日志、诊断信息、事件、编排 MCP 响应、导出文件或 Agent prompt 中保存或传递凭据；凭据只由各 Agent 保存在其配置目录或 OS secret store 中。账号相关诊断 MUST 默认脱敏。

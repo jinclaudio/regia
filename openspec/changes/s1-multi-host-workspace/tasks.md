@@ -36,7 +36,8 @@
 - [ ] 4.6 实现 daemon 升级（协议协商 + 健康检查）、失败回滚与手动卸载命令；验证：注入协商失败的新版本后显示 `daemon_upgrade_rolled_back` 且旧版本恢复运行
 - [ ] 4.7 实现 linger 提示、root 运行提示与连接诊断页（分阶段结果、脱敏）；验证：在未启用 linger 的容器上显示建议命令；诊断输出中不含 token 与环境变量秘密
 - [ ] 4.8 实现远端 Agent 检测（版本、登录状态、能力），不复制本地凭据；验证：远端未登录 Codex 显示 `provider_not_logged_in`
-- [ ] 4.9 编写 Hosts 部署向导与"root 运行与 hc 安全边界"文档；验证：按文档在新的测试容器上完成接入与部署
+- [ ] 4.9 实现 Client 专属 Agent 配置目录（按 Client × Provider），本地运行且作用于客户 Host 的 Agent 只用该目录启动并清除继承 API Key；未配置返回 `client_account_required`；验证：remote-execution-modes 中"客户账号"两个场景
+- [ ] 4.10 编写 Hosts 部署向导与"root 运行与 hc 安全边界"文档；验证：按文档在新的测试容器上完成接入与部署
 
 ## 5. herdr-core 模式与纯 SSH 模式
 
