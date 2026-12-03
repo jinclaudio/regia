@@ -1,0 +1,8 @@
+---
+source: crates/regia-protocol/tests/snapshots.rs
+expression: payload
+---
+{
+  "type": "native_session_assigned",
+  "native_session_id": "6f1c2d9e-1f0b-4a3e-9b7a-0d1c2b3a4e5f"
+}

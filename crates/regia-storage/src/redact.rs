@@ -155,7 +155,10 @@ impl Redactor {
                     *raw = map;
                 }
             }
-            EventPayload::TurnStarted | EventPayload::PermissionResolved { .. } | EventPayload::Usage { .. } => {}
+            EventPayload::TurnStarted
+            | EventPayload::PermissionResolved { .. }
+            | EventPayload::Usage { .. }
+            | EventPayload::NativeSessionAssigned { .. } => {}
         }
     }
 }

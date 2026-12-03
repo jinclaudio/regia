@@ -19,6 +19,12 @@ pub enum ErrorKind {
     AlreadyDecided,
     /// 同一个 `command_id` 已被用于另一个方法。
     CommandIdConflict,
+    /// steering 的目标回合与当前回合不一致。
+    TurnMismatch,
+    /// 想追加输入的回合已不在运行（已结束或从未开始）。
+    TurnNotRunning,
+    /// 目标原生会话已被另一个活跃会话独占。
+    SessionBusy,
     Lagged,
     ShuttingDown,
     Internal,

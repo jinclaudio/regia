@@ -27,6 +27,7 @@ regia-core = { path = "crates/regia-core" }
 regia-client = { path = "crates/regia-client" }
 
 anyhow = "1"
+async-trait = "0.1"
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

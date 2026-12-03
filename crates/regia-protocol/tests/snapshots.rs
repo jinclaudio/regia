@@ -115,6 +115,12 @@ fn payload_snapshots() {
             },
         ),
         (
+            "native_session_assigned",
+            EventPayload::NativeSessionAssigned {
+                native_session_id: regia_protocol::ids::NativeSessionId("6f1c2d9e-1f0b-4a3e-9b7a-0d1c2b3a4e5f".into()),
+            },
+        ),
+        (
             "unknown",
             EventPayload::unknown(
                 "future_type",

@@ -1,6 +1,6 @@
 //! 统一事件。每条事件持久化后才广播，带 Host 内 `host_seq` 与 Thread 内 `thread_seq`。
 
-use crate::ids::{PermissionRequestId, ThreadId, TurnId};
+use crate::ids::{NativeSessionId, PermissionRequestId, ThreadId, TurnId};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -133,6 +133,13 @@ pub enum EventPayload {
         provider: String,
         raw: Value,
     },
+    /// 会话级事件：Adapter 首次获知原生会话 id（例如 Claude Code 在首轮输出后才给出）。
+    ///
+    /// 该事件不属于任何回合（信封的 `turn_id` 为 `None`）；core 收到后持久化，供
+    /// daemon 重启后恢复。若 Adapter 在建立会话时已知 id，可立即发出。
+    NativeSessionAssigned {
+        native_session_id: NativeSessionId,
+    },
     /// 本端不认识的 `type`（较新的 daemon 在同一 `major` 内追加的事件类型）。
     ///
     /// `raw` 是去除 `type` 后的整段 JSON；`type_name` 保留原始类型。
@@ -204,6 +211,9 @@ enum KnownPayload {
         provider: String,
         raw: Value,
     },
+    NativeSessionAssigned {
+        native_session_id: NativeSessionId,
+    },
 }
 
 /// 已知类型的线格式字符串，顺序与 [`EventPayload::KNOWN_TAGS`] 一致。
@@ -222,6 +232,7 @@ fn known_tag(known: &KnownPayload) -> &'static str {
         KnownPayload::TurnEnd { .. } => "turn_end",
         KnownPayload::Error { .. } => "error",
         KnownPayload::NativeEvent { .. } => "native_event",
+        KnownPayload::NativeSessionAssigned { .. } => "native_session_assigned",
     }
 }
 
@@ -267,6 +278,9 @@ impl From<KnownPayload> for EventPayload {
             KnownPayload::TurnEnd { outcome, reason } => EventPayload::TurnEnd { outcome, reason },
             KnownPayload::Error { code, detail } => EventPayload::Error { code, detail },
             KnownPayload::NativeEvent { provider, raw } => EventPayload::NativeEvent { provider, raw },
+            KnownPayload::NativeSessionAssigned { native_session_id } => {
+                EventPayload::NativeSessionAssigned { native_session_id }
+            }
         }
     }
 }
@@ -314,6 +328,9 @@ impl From<EventPayload> for KnownPayload {
             EventPayload::TurnEnd { outcome, reason } => KnownPayload::TurnEnd { outcome, reason },
             EventPayload::Error { code, detail } => KnownPayload::Error { code, detail },
             EventPayload::NativeEvent { provider, raw } => KnownPayload::NativeEvent { provider, raw },
+            EventPayload::NativeSessionAssigned { native_session_id } => {
+                KnownPayload::NativeSessionAssigned { native_session_id }
+            }
             EventPayload::Unknown { .. } => {
                 unreachable!("unknown payloads are serialized through the raw JSON path")
             }
@@ -337,6 +354,7 @@ impl EventPayload {
         "turn_end",
         "error",
         "native_event",
+        "native_session_assigned",
     ];
 
     /// 事件的机器可读类型名，与线格式的 `type` 字段一致。
@@ -355,6 +373,7 @@ impl EventPayload {
             EventPayload::TurnEnd { .. } => "turn_end",
             EventPayload::Error { .. } => "error",
             EventPayload::NativeEvent { .. } => "native_event",
+            EventPayload::NativeSessionAssigned { .. } => "native_session_assigned",
             EventPayload::Unknown { type_name, .. } => type_name,
         }
     }

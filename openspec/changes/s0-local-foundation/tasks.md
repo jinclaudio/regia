@@ -22,8 +22,8 @@
 
 ## 4. Provider 契约与 fake Adapter
 
-- [ ] 4.1 定义 Provider trait、能力声明与会话接口；实现脚本化 fake Adapter；验证 fake 通过契约测试套件
-- [ ] 4.2 编写可复用契约测试套件（创建、发送、流式、TurnEnd 唯一、取消、进程崩溃、unsupported）；验证 fake 全部通过
+- [x] 4.1 定义 Provider trait、能力声明与会话接口；实现脚本化 fake Adapter；验证 fake 通过契约测试套件
+- [x] 4.2 编写可复用契约测试套件（创建、发送、流式、TurnEnd 唯一、取消、进程崩溃、unsupported）；验证 fake 全部通过
 
 ## 5. Claude Code 与 Codex Adapter
 

@@ -69,6 +69,9 @@
 | `no_active_turn` | 没有可取消的回合 | `thread_id` |
 | `already_decided` | 权限请求已决议 | `request_id` |
 | `command_id_conflict` | 同一 `command_id` 已用于另一个方法 | `command_id`, `method`, `stored_method` |
+| `turn_mismatch` | 追加输入的目标回合与当前回合不一致 | `thread_id`, `turn_id`, `active_turn_id` |
+| `turn_not_running` | 目标回合已结束或从未开始 | `thread_id`, `turn_id` |
+| `session_busy` | 目标原生会话已被另一个活跃会话独占 | `resource`, `id` |
 | `lagged` | 该订阅落后过多，需按游标重新订阅 | `missed` |
 | `shutting_down` | daemon 正在停止 | - |
 | `internal` | 内部错误 | - |
@@ -214,8 +217,15 @@ daemon 主动推送的消息不带 `id`。
 
 事件类型（`event.type`）为 `user_message`、`turn_started`、`text_delta`、`reasoning`、`tool_call`、
 `tool_update`、`permission_request`、`permission_resolved`、`file_change`、`usage`、`turn_end`、
-`error`、`native_event`。每个回合以且仅以一个 `turn_end` 结束，`outcome` 为 `completed`、
+`error`、`native_event`、`native_session_assigned`。每个回合以且仅以一个 `turn_end` 结束，`outcome` 为 `completed`、
 `cancelled`、`failed` 或 `interrupted`。
+
+`native_session_assigned` 是会话级事件：信封**省略** `turn_id` 字段（不是输出 `null`）：
+Adapter 首次获知原生会话 id（例如 Claude Code 在首轮输出后才分配）时发出，core 据此持久化并在
+daemon 重启后恢复会话。客户端应把它并入该 Thread 的历史，但不得视为某回合的输出。
+
+同理，`turn_id`、`native_ref` 等可选信封/负载字段为空时一律省略而不是写 `null`；
+客户端必须把缺失等价于「不属于任何回合/没有原生来源」。
 
 同一 `major` 版本内可以追加新的事件类型。以 `event.type` 标识的负载与 `event` 对象上
 并列的信封字段（如 `native_ref`）互不干扰；客户端遇到不认识的 `event.type` 时，必须把

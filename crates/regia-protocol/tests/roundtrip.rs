@@ -11,6 +11,15 @@ fn error_kind_is_snake_case_and_tolerates_unknown() {
     );
     let k: ErrorKind = serde_json::from_value(json!("something_from_the_future")).unwrap();
     assert_eq!(k, ErrorKind::Unknown);
+    // 新增的错误码也在线格式里稳定出现。
+    assert_eq!(
+        serde_json::to_value(ErrorKind::SessionBusy).unwrap(),
+        json!("session_busy")
+    );
+    assert_eq!(
+        serde_json::to_value(ErrorKind::TurnNotRunning).unwrap(),
+        json!("turn_not_running")
+    );
 }
 
 #[test]
@@ -76,4 +85,35 @@ fn version_compatibility_is_by_major() {
     let a = ProtocolVersion { major: 0, minor: 1 };
     assert!(a.is_compatible_with(ProtocolVersion { major: 0, minor: 9 }));
     assert!(!a.is_compatible_with(ProtocolVersion { major: 1, minor: 1 }));
+}
+
+/// 会话级事件：`turn_id` 缺失（省略字段），而不是显式 `null`；文档与序列化一致。
+#[test]
+fn session_level_envelope_omits_turn_id() {
+    let envelope = regia_protocol::event::EventEnvelope {
+        host_seq: 1,
+        thread_id: ThreadId::from(uuid::Uuid::from_u128(1)),
+        thread_seq: 1,
+        turn_id: None,
+        ts_ms: 0,
+        event: regia_protocol::event::Event::from(regia_protocol::event::EventPayload::NativeSessionAssigned {
+            native_session_id: regia_protocol::ids::NativeSessionId("native-1".to_owned()),
+        }),
+    };
+    let value = serde_json::to_value(&envelope).unwrap();
+    assert!(
+        value.get("turn_id").is_none(),
+        "session-level envelopes must omit turn_id, got {value}"
+    );
+    // 文档：会话级事件不得写成 turn_id: null。
+    let text = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/protocol.md"))
+        .unwrap();
+    assert!(
+        !text.contains("turn_id` 为 `null`"),
+        "protocol.md must describe omission, not an explicit null turn_id"
+    );
+    assert!(
+        text.contains("turn_id` 字段（不是输出 `null`）"),
+        "protocol.md must document that session-level events omit turn_id"
+    );
 }
