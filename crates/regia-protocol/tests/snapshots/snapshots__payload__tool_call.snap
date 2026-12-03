@@ -1,0 +1,12 @@
+---
+source: crates/regia-protocol/tests/snapshots.rs
+expression: payload
+---
+{
+  "type": "tool_call",
+  "call_id": "call_1",
+  "tool": "Read",
+  "input": {
+    "path": "src/lib.rs"
+  }
+}

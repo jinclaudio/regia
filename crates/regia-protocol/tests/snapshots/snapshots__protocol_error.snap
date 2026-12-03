@@ -1,0 +1,10 @@
+---
+source: crates/regia-protocol/tests/snapshots.rs
+expression: err
+---
+{
+  "kind": "invalid_params",
+  "params": {
+    "field": "text"
+  }
+}

@@ -1,0 +1,9 @@
+---
+source: crates/regia-protocol/tests/snapshots.rs
+expression: payload
+---
+{
+  "type": "error",
+  "code": "provider_unavailable",
+  "detail": "diagnostic only"
+}

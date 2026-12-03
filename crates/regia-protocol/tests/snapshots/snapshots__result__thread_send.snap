@@ -1,0 +1,8 @@
+---
+source: crates/regia-protocol/tests/snapshots.rs
+expression: "ThreadSendResult { turn_id: turn(), steered: false }"
+---
+{
+  "turn_id": "01930000-0000-7000-8000-000000000002",
+  "steered": false
+}

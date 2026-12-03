@@ -4,21 +4,21 @@
 
 - [x] 1.1 建立 Cargo workspace（edition 2024）与 D1 中的 8 个 crate 骨架、rustfmt/clippy 配置；验证 `cargo build --workspace` 与 `cargo clippy --workspace -- -D warnings` 通过
 - [ ] 1.2 建立 CI（GitHub Actions：fmt、clippy、test，Linux）；验证本地 `act` 或推送后流水线通过
-- [ ] 1.3 GPUI spike：`regia-desktop` 打开窗口，使用 gpui-component 的输入框；验证 X11 与 Wayland 下 fcitx5 拼音输入、预编辑与候选框位置，结果记录到 design.md D8
+- [ ] 1.3 GPUI spike（先读 `.agents/skills/gpui-kit` Coding Guides 与 `.refs/gpui-kit/examples`）：`regia-desktop` 打开窗口，依赖 `gpui-kit` 0.12，使用其 Input 与虚拟列表（流式追加 2,000 行不卡顿）；验证 X11 与 Wayland 下 fcitx5 拼音输入、预编辑与候选框位置，结果记录到 design.md D8
 - [ ] 1.4 i18n spike：Fluent 加载 en / zh-CN，运行时切换一个窗口标题与按钮；验证切换无需重启
 
 ## 2. 协议
 
 - [x] 2.1 在 `regia-protocol` 定义 JSON-RPC 信封、hello、错误结构 `{kind, params}` 与错误码枚举；验证序列化往返单元测试
-- [ ] 2.2 定义统一事件类型（TextDelta、Reasoning、ToolCall、ToolUpdate、PermissionRequest、FileChange、Usage、TurnEnd、Error、NativeEvent）与 Thread/Turn 方法参数；验证 JSON 快照测试（insta）
-- [ ] 2.3 编写 `docs/protocol.md`（方法、通知、错误码、版本规则）；验证文档中示例可被测试反序列化
+- [x] 2.2 定义统一事件类型（TextDelta、Reasoning、ToolCall、ToolUpdate、PermissionRequest、FileChange、Usage、TurnEnd、Error、NativeEvent）与 Thread/Turn 方法参数；验证 JSON 快照测试（insta）
+- [x] 2.3 编写 `docs/protocol.md`（方法、通知、错误码、版本规则）；验证文档中示例可被测试反序列化
 
 ## 3. 事件存储
 
-- [ ] 3.1 实现迁移框架与 schema v1；验证空库初始化与重复启动幂等的测试
-- [ ] 3.2 实现单写线程、host_seq/thread_seq 事务内分配与批量写入；验证多会话并发写入后编号连续唯一的测试
-- [ ] 3.3 实现分页读取、按游标读取、命令幂等表、原生事件表；验证 10,000 事件分页测试与 command_id 重复测试
-- [ ] 3.4 实现启动时 interrupted 标记与秘密脱敏；验证模拟崩溃恢复测试与 API key 不入库测试
+- [x] 3.1 实现迁移框架与 schema v1；验证空库初始化与重复启动幂等的测试
+- [x] 3.2 实现单写者 Store API（写方法 `&mut self`）、host_seq/thread_seq 事务内分配与批量写入；验证多会话并发写入后编号连续唯一的测试（专用写线程、写通道与读连接池移至 6.1）
+- [x] 3.3 实现分页读取、按游标读取、命令幂等表、原生事件表；验证 10,000 事件分页测试与 command_id 重复测试
+- [x] 3.4 实现启动时 interrupted 标记与秘密脱敏；验证模拟崩溃恢复测试与 API key 不入库测试
 
 ## 4. Provider 契约与 fake Adapter
 
@@ -35,7 +35,7 @@
 
 ## 6. Core 与 daemon
 
-- [ ] 6.1 `regia-core`：会话管理、回合状态机、事件总线（先持久化后广播）、权限请求单次决议；验证基于 fake Adapter 的单元测试（含 already_decided、turn_in_progress）
+- [ ] 6.1 `regia-core`：存储专用写线程 + 写通道 + 只读连接池（async 调用不阻塞运行时），会话管理、回合状态机、事件总线（先持久化后广播）、权限请求单次决议；验证基于 fake Adapter 的单元测试（含 already_decided、turn_in_progress）
 - [ ] 6.2 `regiad serve`：Unix socket（0700）、单实例 flock、残留 socket 清理、hello 握手、请求分发；验证集成测试启动两个实例时第二个失败
 - [ ] 6.3 事件订阅：游标补发到实时的无缝切换、慢客户端 lagged 断开；验证断线补发与慢客户端集成测试
 - [ ] 6.4 `regiad connect` stdio 桥接与按需拉起；优雅停止（SIGTERM → cancel → interrupted）；验证管道 hello 测试与停止后无残留子进程

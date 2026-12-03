@@ -1,0 +1,7 @@
+---
+source: crates/regia-protocol/tests/snapshots.rs
+expression: "EventsSubscribeParams { after_host_seq: Some(41) }"
+---
+{
+  "after_host_seq": 41
+}

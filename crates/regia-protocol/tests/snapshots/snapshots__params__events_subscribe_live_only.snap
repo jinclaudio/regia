@@ -1,0 +1,5 @@
+---
+source: crates/regia-protocol/tests/snapshots.rs
+expression: "EventsSubscribeParams { after_host_seq: None }"
+---
+{}

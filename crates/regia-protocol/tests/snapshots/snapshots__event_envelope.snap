@@ -1,0 +1,15 @@
+---
+source: crates/regia-protocol/tests/snapshots.rs
+expression: envelope
+---
+{
+  "host_seq": 42,
+  "thread_id": "01930000-0000-7000-8000-000000000001",
+  "thread_seq": 7,
+  "turn_id": "01930000-0000-7000-8000-000000000002",
+  "ts_ms": 1767000000000,
+  "event": {
+    "type": "text_delta",
+    "text": "chunk"
+  }
+}

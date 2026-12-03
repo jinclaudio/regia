@@ -1,0 +1,12 @@
+---
+source: crates/regia-protocol/tests/snapshots.rs
+expression: "DaemonStatus\n{\n    host_id:\n    HostId::from(Uuid::from_u128(0x0193_0000_0000_7000_8000_0000_0000_0005)),\n    daemon_version: \"0.0.1\".into(), pid: 4242, started_ms: TS, last_host_seq:\n    42, running_threads: 1,\n}"
+---
+{
+  "host_id": "01930000-0000-7000-8000-000000000005",
+  "daemon_version": "0.0.1",
+  "pid": 4242,
+  "started_ms": 1767000000000,
+  "last_host_seq": 42,
+  "running_threads": 1
+}

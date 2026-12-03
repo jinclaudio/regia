@@ -1,0 +1,9 @@
+---
+source: crates/regia-protocol/tests/snapshots.rs
+expression: payload
+---
+{
+  "type": "file_change",
+  "path": "src/lib.rs",
+  "kind": "modify"
+}

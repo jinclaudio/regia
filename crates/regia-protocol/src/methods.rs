@@ -144,3 +144,44 @@ pub struct DaemonStatus {
     pub last_host_seq: u64,
     pub running_threads: u32,
 }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ThreadCreateResult {
+    pub thread: ThreadInfo,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ThreadListResult {
+    pub threads: Vec<ThreadInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TurnCancelResult {
+    pub cancelled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<TurnId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PermissionRespondResult {
+    pub request_id: PermissionRequestId,
+    pub decision: PermissionDecision,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EventsSubscribeResult {
+    /// 实时事件将从该 host_seq 之后开始推送；`replayed` 为已补发条数。
+    pub after_host_seq: u64,
+    pub replayed: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProviderListResult {
+    pub providers: Vec<ProviderInfo>,
+}
+
+/// `lagged` 通知的参数：客户端错过了 `missed` 条事件，应按游标重新订阅。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LaggedParams {
+    pub missed: u64,
+}

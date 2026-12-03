@@ -1,0 +1,10 @@
+---
+source: crates/regia-protocol/tests/snapshots.rs
+expression: payload
+---
+{
+  "type": "usage",
+  "input_tokens": 10,
+  "output_tokens": 20,
+  "cost_usd": 0.0012
+}

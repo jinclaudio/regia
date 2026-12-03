@@ -1,23 +1,85 @@
-use anyhow::Result;
-use rusqlite::Connection;
+//! 迁移框架：内嵌 SQL 文件，版本记录在 `meta.schema_version`。
+//!
+//! 迁移只能追加。每个迁移在自己的 `IMMEDIATE` 事务内执行并在同一事务内更新版本号：
+//!
+//! - 重复启动幂等：版本已是最新时不做任何写入。
+//! - 并发打开安全：写锁先于版本检查获取，因此第二个进程不会重复执行迁移。
+//! - 版本高于本构建时拒绝打开（[`StorageError::SchemaTooNew`]）。
 
-/// 迁移列表：只能追加。
+use crate::error::{Result, StorageError};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+
 const MIGRATIONS: &[&str] = &[include_str!("../migrations/0001_init.sql")];
 
+/// 本构建支持的 schema 版本。
+pub const SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;
+
+const SCHEMA_VERSION_KEY: &str = "schema_version";
+
+/// 读取数据库记录的 schema 版本；`meta` 表不存在时为 0。
 pub fn current_version(conn: &Connection) -> Result<u32> {
-    Ok(conn.pragma_query_value(None, "user_version", |r| r.get(0))?)
+    let has_meta = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta'",
+            [],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if !has_meta {
+        return Ok(0);
+    }
+
+    let raw: Option<String> = conn
+        .query_row("SELECT value FROM meta WHERE key = ?1", [SCHEMA_VERSION_KEY], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    match raw {
+        None => Ok(0),
+        Some(value) => value
+            .parse::<u32>()
+            .map_err(|e| StorageError::Corrupt(format!("meta.{SCHEMA_VERSION_KEY} = {value:?}: {e}"))),
+    }
 }
 
-pub fn run(conn: &mut Connection) -> Result<()> {
-    let current = current_version(conn)? as usize;
-    if current > MIGRATIONS.len() {
-        anyhow::bail!("database schema {current} is newer than this build ({})", MIGRATIONS.len());
-    }
-    for (i, sql) in MIGRATIONS.iter().enumerate().skip(current) {
-        let tx = conn.transaction()?;
-        tx.execute_batch(sql)?;
-        tx.pragma_update(None, "user_version", (i + 1) as u32)?;
-        tx.commit()?;
+fn ensure_not_from_the_future(found: u32) -> Result<()> {
+    if found > SCHEMA_VERSION {
+        return Err(StorageError::SchemaTooNew {
+            found,
+            supported: SCHEMA_VERSION,
+        });
     }
     Ok(())
+}
+
+/// 把数据库迁移到 [`SCHEMA_VERSION`]，返回迁移后的版本。
+pub fn run(conn: &mut Connection) -> Result<u32> {
+    loop {
+        let current = current_version(conn)?;
+        ensure_not_from_the_future(current)?;
+        if current == SCHEMA_VERSION {
+            return Ok(current);
+        }
+
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // 拿到写锁后重新读取，避免与并发打开的进程重复迁移。
+        let current = current_version(&tx)?;
+        ensure_not_from_the_future(current)?;
+        if current == SCHEMA_VERSION {
+            tx.commit()?;
+            return Ok(current);
+        }
+
+        let tx = {
+            tx.execute_batch(MIGRATIONS[current as usize])?;
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![SCHEMA_VERSION_KEY, (current + 1).to_string()],
+            )?;
+            tx
+        };
+        tx.commit()?;
+    }
 }

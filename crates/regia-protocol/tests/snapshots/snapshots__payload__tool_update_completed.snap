@@ -1,0 +1,10 @@
+---
+source: crates/regia-protocol/tests/snapshots.rs
+expression: payload
+---
+{
+  "type": "tool_update",
+  "call_id": "call_1",
+  "status": "completed",
+  "output": "ok"
+}

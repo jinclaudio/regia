@@ -1,0 +1,12 @@
+---
+source: crates/regia-protocol/tests/snapshots.rs
+expression: payload
+---
+{
+  "type": "native_event",
+  "provider": "claude_code",
+  "raw": {
+    "subtype": "init",
+    "type": "system"
+  }
+}

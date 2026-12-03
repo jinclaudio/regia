@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
-use uuid::Uuid;
+pub use uuid::Uuid;
 
 macro_rules! id_type {
     ($(#[$m:meta])* $name:ident) => {
@@ -30,23 +30,31 @@ macro_rules! id_type {
     };
 }
 
-id_type!(/// Host 标识，daemon 首次启动时生成并持久化。
-    HostId);
-id_type!(/// 会话（Thread）。
-    ThreadId);
-id_type!(/// 回合：一次用户输入到 TurnEnd。
-    TurnId);
-id_type!(/// 客户端生成的幂等命令 id。
-    CommandId);
-id_type!(/// 权限请求。
-    PermissionRequestId);
+id_type!(
+    /// Host 标识，daemon 首次启动时生成并持久化。
+    HostId
+);
+id_type!(
+    /// 会话（Thread）。
+    ThreadId
+);
+id_type!(
+    /// 回合：一次用户输入到 TurnEnd。
+    TurnId
+);
+id_type!(
+    /// 客户端生成的幂等命令 id。
+    CommandId
+);
+id_type!(
+    /// 权限请求。
+    PermissionRequestId
+);
 
 /// Provider 原生会话 id（Claude Code session id、Codex thread id），格式由 Provider 决定。
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct NativeSessionId(pub String);
-
-pub use uuid::Uuid;
 
 macro_rules! from_uuid {
     ($($t:ident),*) => {$(

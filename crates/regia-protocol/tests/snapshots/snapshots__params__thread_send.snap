@@ -1,0 +1,9 @@
+---
+source: crates/regia-protocol/tests/snapshots.rs
+expression: "ThreadSendParams\n{ command_id: command(), thread_id: thread(), text: \"run the tests\".into(), }"
+---
+{
+  "command_id": "01930000-0000-7000-8000-000000000003",
+  "thread_id": "01930000-0000-7000-8000-000000000001",
+  "text": "run the tests"
+}

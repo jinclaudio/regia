@@ -1,0 +1,12 @@
+---
+source: crates/regia-protocol/tests/snapshots.rs
+expression: "HelloParams\n{\n    protocol: ProtocolVersion::CURRENT, client_name: \"regia-cli\".into(),\n    client_version: \"0.0.1\".into(),\n}"
+---
+{
+  "protocol": {
+    "major": 0,
+    "minor": 1
+  },
+  "client_name": "regia-cli",
+  "client_version": "0.0.1"
+}

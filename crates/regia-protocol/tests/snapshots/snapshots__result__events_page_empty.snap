@@ -1,0 +1,8 @@
+---
+source: crates/regia-protocol/tests/snapshots.rs
+expression: "EventsPage { events: Vec::new(), has_more: false, }"
+---
+{
+  "events": [],
+  "has_more": false
+}

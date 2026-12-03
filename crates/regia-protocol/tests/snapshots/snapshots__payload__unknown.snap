@@ -1,0 +1,13 @@
+---
+source: crates/regia-protocol/tests/snapshots.rs
+expression: payload
+---
+{
+  "field": 1,
+  "nested": {
+    "a": [
+      true
+    ]
+  },
+  "type": "future_type"
+}

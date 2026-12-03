@@ -1,0 +1,7 @@
+---
+source: crates/regia-protocol/tests/snapshots.rs
+expression: payload
+---
+{
+  "type": "turn_started"
+}

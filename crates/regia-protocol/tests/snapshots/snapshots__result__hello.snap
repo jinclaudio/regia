@@ -1,0 +1,16 @@
+---
+source: crates/regia-protocol/tests/snapshots.rs
+expression: "HelloResult\n{\n    protocol: ProtocolVersion::CURRENT, daemon_version: \"0.0.1\".into(),\n    host_id:\n    HostId::from(Uuid::from_u128(0x0193_0000_0000_7000_8000_0000_0000_0005)),\n    capabilities: vec![\"events.page\".into(), \"thread.send\".into()],\n}"
+---
+{
+  "protocol": {
+    "major": 0,
+    "minor": 1
+  },
+  "daemon_version": "0.0.1",
+  "host_id": "01930000-0000-7000-8000-000000000005",
+  "capabilities": [
+    "events.page",
+    "thread.send"
+  ]
+}

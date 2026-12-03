@@ -1,0 +1,9 @@
+---
+source: crates/regia-protocol/tests/snapshots.rs
+expression: with_native
+---
+{
+  "type": "text_delta",
+  "text": "x",
+  "native_ref": 3
+}

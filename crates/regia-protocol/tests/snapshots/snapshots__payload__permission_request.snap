@@ -1,0 +1,12 @@
+---
+source: crates/regia-protocol/tests/snapshots.rs
+expression: payload
+---
+{
+  "type": "permission_request",
+  "request_id": "01930000-0000-7000-8000-000000000004",
+  "tool": "Bash",
+  "input": {
+    "command": "ls"
+  }
+}

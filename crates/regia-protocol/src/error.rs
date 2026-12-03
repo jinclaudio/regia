@@ -17,6 +17,8 @@ pub enum ErrorKind {
     TurnInProgress,
     NoActiveTurn,
     AlreadyDecided,
+    /// 同一个 `command_id` 已被用于另一个方法。
+    CommandIdConflict,
     Lagged,
     ShuttingDown,
     Internal,

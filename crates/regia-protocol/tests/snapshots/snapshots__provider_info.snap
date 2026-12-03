@@ -1,0 +1,13 @@
+---
+source: crates/regia-protocol/tests/snapshots.rs
+expression: "ProviderInfo\n{\n    id: \"claude_code\".into(), available: true, version:\n    Some(\"2.1.335\".into()), capabilities:\n    vec![\"resume\".into(), \"permissions\".into()], unavailable_reason: None,\n}"
+---
+{
+  "id": "claude_code",
+  "available": true,
+  "version": "2.1.335",
+  "capabilities": [
+    "resume",
+    "permissions"
+  ]
+}

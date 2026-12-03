@@ -1,0 +1,9 @@
+---
+source: crates/regia-protocol/tests/snapshots.rs
+expression: "ThreadCreateParams\n{\n    command_id: command(), provider: \"codex\".into(), cwd: \"/tmp\".into(),\n    title: None,\n}"
+---
+{
+  "command_id": "01930000-0000-7000-8000-000000000003",
+  "provider": "codex",
+  "cwd": "/tmp"
+}
