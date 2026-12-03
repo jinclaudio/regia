@@ -8,7 +8,10 @@ S0 / S1 让单个 Agent 可以在本地与远端 Host 上对话，但还不能�
 
 - 新增角色注册表：Coordinator、Oracle、Librarian、Finder、Implementer、Reviewer 六个内置模板（中英两版指令），角色 = 指令 + 默认 Agent + 默认权限模式 + 超时；角色不提供权限保证。
 - 新增 Task / TaskAttempt 编排模型：`Task.parent_id` 是唯一权威层级；状态机（queued、waiting_dependency、running、waiting_permission、interrupted、succeeded、failed、cancelled）与显式原因；依赖与阻断 / 跳过；取消传播；重试产生新 attempt 与新 Thread；结构化结果回传；递归深度、并发、超时上限与一键停止。
-- 新增 daemon 内的编排 MCP 端点及工具合同（list_agents、list_roles、delegate_task、get_task_status、wait_for_task、send_message、read_thread、handoff、get_artifacts、cancel_task）；每会话注入独立 token；只校验调用者身份与客户边界，另执行深度 / 并发 / 超时上限；**不校验读写范围**。
+- 新增 daemon 内的编排 MCP 端点及工具合同（list_agents、list_roles、delegate_task、get_task_status、wait_for_task、send_message、list_threads、search_threads、read_thread（支持按问题提取）、handoff、get_artifacts、cancel_task）；每会话注入独立 token；只校验调用者身份与客户边界，另执行深度 / 并发 / 超时上限；**不校验读写范围**。
+- 新增管理会话（全局助手）：任意 Thread 可设为管理会话，跨 Workspace / Host 查找会话、查看状态、发送指令、汇总结果；默认只见当前 Client，跨 Client 只能由用户在 UI 中开启并留痕。
+- 新增 Composer `@thread` 引用：按问题从其他 Thread 提取相关结论与引用，不灌入完整历史。
+- Reviewer 默认交叉模型：审查者自动避开实现者的 Provider / 模型组合。
 - 新增 Handoff：按 PRD 05 schema 创建带来源引用的交接包并启动目标会话；引用失效时保留摘录并标记。
 - 新增 Task Inspector：父子任务树、角色、依赖、时间线、失败原因、取消、重新运行；父会话内的子任务进度卡与结构化结果；手动委派入口（供无法注入 MCP 的 Agent 使用）。
 - 编排层不新增任何权限检查、只读强制或 production 写入拦截；Agent 原生权限请求照常透传。

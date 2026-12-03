@@ -12,6 +12,8 @@ Agent Workspace 为暂定代号。开源项目；作者即产品负责人、开�
 - 统一 Task / Thread 层级、事件编号作用域，补齐实体表与 Handoff schema。
 - SSH 下优先使用 herdr-core：负责远程 Host 接入、daemon 托管、持久终端与远程文件操作；新增 herdr-core 连接模式。
 - 新增多语言适配（P0）：首版简体中文 + English，CJK 输入法与字体在 S0 验证。
+- 借鉴 Amp：管理会话（全局助手）、Composer `@thread` 按问题提取、审查默认交叉模型（S2）；端口预览（S1）。不借鉴云端执行环境与官方控制平面。
+- 自举：S0 可用后即用 Regia 开发 Regia，S2 起编排循环由 Regia 自身承担。
 
 ---
 
@@ -105,10 +107,23 @@ Agent Workspace 为暂定代号。开源项目；作者即产品负责人、开�
 | list_agents / list_roles | 返回可用 Agent、能力与角色 |
 | delegate_task | 指定角色、目标、上下文引用、依赖；返回 task_id |
 | get_task_status / wait_for_task | 查询状态或有界等待；支持超时 |
-| send_message | 向运行中任务发消息；无 steering 能力时排队或拒绝 |
-| read_thread | 读取同一客户范围内的历史消息或摘要 |
+| send_message | 向任务或 Thread 发消息；无 steering 能力时排队或拒绝；空闲 Thread 开始新回合 |
+| list_threads / search_threads | 按状态、Workspace、Host 列出或按关键词检索可见范围内的 Thread（只返回元数据与命中片段） |
+| read_thread | 分页读取历史；带 `question` 时由提取模型只返回相关结论与消息引用，不灌入完整历史 |
 | handoff | 创建带来源引用的交接包并启动目标会话 |
 | get_artifacts / cancel_task | 获取产物引用或终止任务 |
+
+### 管理会话（借鉴 Amp Puck）
+任意 Thread 可设为管理会话：跨 Workspace / Host 查找会话、查看状态、给运行中的 Agent 发指令、汇总多个 Agent 的结果。**可见范围默认是当前 Client**；跨 Client 只能由用户在 UI 中显式开启，Agent 无法自行扩大范围，每次跨 Client 访问写入时间线并持续标识。委派出的子任务归属目标 Workspace 的 Client，使用该 Client 的账号。
+
+### Thread 引用（借鉴 Amp Read Thread）
+Composer 支持 `@thread`：选择同一 Client 内的 Thread 并附问题，发送前由提取模型给出相关结论与引用，可预览、编辑、移除。用于"按上次会话里定的方案继续"，避免把整段历史塞进上下文。
+
+### 审查默认交叉模型
+Reviewer 配置备选 Provider / 模型列表；审查时自动避开实现者使用的组合（例如 DeepSeek 实现、GPT 审查），无可用备选时照常审查并标记 `same_model_review`。
+
+### 不借鉴的部分
+Amp 的云端 Orb、官方控制平面与默认免审批执行与本产品的 local-first、客户数据不出客户机器、沿用 Agent 原生权限的原则冲突，不采用。Spaces（多 Agent 编排）、Runner（远程执行节点）分别已由 S2 编排与 S1 Host/daemon 覆盖。
 
 MCP 端点仅做两类校验：**调用者身份**（每个会话注入独立 token，防止本机其他进程冒充）与**客户边界**（不得引用其他客户的 Thread / 产物）。另执行递归深度、并发、超时上限。不校验读写范围。无法注入 MCP 的 Agent 仍可通过 UI 手动委派。
 
@@ -334,13 +349,15 @@ P0 支持多 Host 并行连接、切换，以及各 Host 内独立编排。自�
 | 阶段 | 交付物 | 退出条件 |
 |---|---|---|
 | S0 本地基础 | 本地 daemon、Claude Code + Codex Adapter、GPUI 流式聊天、SQLite 事件日志 | Linux 构建；两个 Agent 可在 GPUI 中对话、取消、处理原生权限请求；关闭 GUI 后 daemon 继续运行；确认 GPUI 组件库兼容性；i18n 框架接入，中英切换可用；Linux 中文输入法在 Composer 中可用 |
-| S1 多 Host 工作台 | Client / Project / Workspace / Thread；herdr-core 集成（Host 接入、daemon 托管、终端 attach）；herdr-core 模式与纯 SSH 模式；OpenCode、Pi Adapter | 同项目本地与远端 Workspace 并行运行；SSH 断开后远端任务继续、重连补发事件；GPUI attach 远端 hc 终端；验证原生 Adapter 与 hc 的边界、OSC 7501 状态来源；历史恢复与长列表性能验证 |
-| S2 编排闭环 | Role Registry、编排 MCP、Handoff、Task Inspector | 两个不同 Agent 完成委派与结果回传；失败 / 取消 / 超时可追踪；不跨 Client 引用 |
+| S1 多 Host 工作台 | Client / Project / Workspace / Thread；herdr-core 集成（Host 接入、daemon 托管、终端 attach）；herdr-core 模式与纯 SSH 模式；端口预览（SSH 转发到本机浏览器）；OpenCode、Pi Adapter | 同项目本地与远端 Workspace 并行运行；SSH 断开后远端任务继续、重连补发事件；GPUI attach 远端 hc 终端；验证原生 Adapter 与 hc 的边界、OSC 7501 状态来源；历史恢复与长列表性能验证 |
+| S2 编排闭环 | Role Registry、编排 MCP、Handoff、Task Inspector、管理会话、`@thread` 引用、审查交叉模型 | 两个不同 Agent 完成委派与结果回传；失败 / 取消 / 超时可追踪；不跨 Client 引用 |
 | S3 工程化 | Worktree、Diff、Review 循环、合并任务、重试恢复 | 在真实客户仓库完成"实现—评审—合并"演示 |
 | S4 账号 | Account Manager、额度面板、手动切换 | 06B 验收通过 |
 | S5 扩展 | Workflow / DAG、ACP、Amp、Remote Control（Relay + 手机）、Windows / macOS | 按实际使用排序 |
 
 不部署云端业务后端。不承诺日期，先用 S0 实测结果估算。
+
+**自举（dogfooding）**：S0 退出后，Regia 自身的开发改在 Regia 中进行（本地 Thread 对话、实现与审查）；S1 后用它管理客户 Host；S2 编排闭环可用后，"DeepSeek 实现 → GPT 审查 → 修复 → 复核"的循环由 Regia 的编排 MCP 与管理会话承担，取代当前经 Paseo 的外部编排。每个阶段的退出验收都至少包含一次用 Regia 完成的真实开发任务，使用中发现的问题作为下一阶段的输入。
 
 ## 09 / 待决定事项与参考
 

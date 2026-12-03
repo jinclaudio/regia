@@ -58,3 +58,14 @@ Handoff 在被用于启动新 Thread 前 SHALL 可由用户查看与编辑；由
 #### Scenario: 已使用的 Handoff 不可修改
 - **WHEN** 用户尝试编辑已被某 Thread 使用的 Handoff
 - **THEN** 编辑被拒绝，UI 提供"复制为新 Handoff"
+
+### Requirement: Composer 中引用 Thread
+Composer SHALL 支持 `@thread` 引用：用户选择可见范围内的一个 Thread 并附上问题（可选）。发送时系统 MUST 以 read_thread（带 question）提取相关内容，把提取结果与消息引用作为上下文附在本条消息中，并在时间线中显示被引用的 Thread 与提取结果（可展开、可在发送前编辑或移除）。未附问题时 MUST 使用该 Thread 最新 Handoff 或自动摘要，而不是完整历史。
+
+#### Scenario: 引用另一会话的结论
+- **WHEN** 用户在新 Thread 中输入"按 @thread:架构设计 里定的 RBAC 方案实现后端"
+- **THEN** 发送前显示从"架构设计"中提取的 RBAC 方案及引用；确认后该提取作为上下文随消息发出
+
+#### Scenario: 跨 Client 引用不可选
+- **WHEN** 用户在 Client A 的 Thread 中打开 `@thread` 选择器
+- **THEN** 列表中不出现其他 Client 的 Thread

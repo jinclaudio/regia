@@ -22,6 +22,7 @@ S0 只交付了本地 daemon 与本地聊天，而作者的真实工作场景是
 - `remote-host`: Host 的注册与身份、四种连接方式及优先级、Host key 严格校验、多 Host 并行连接与切换、按 Host 的事件游标与命令去重、远端 daemon 部署 / 升级 / 回滚。
 - `herdr-core-integration`: 通过 hc 接入 SSH 机器、托管远端 daemon、经 SSH stdio 连接 daemon、hc 版本固定与兼容性检查、hc 状态与错误映射。
 - `remote-execution-modes`: herdr-core 模式与纯 SSH 模式下 Agent 运行位置、Diff、Worktree、权限请求、断线、远程文件操作、任务历史的行为与能力标注。
+- `port-preview`: 检测 Agent / 终端在 Host 上启动的 Web 服务端口，经 SSH（或 hc）转发到本机浏览器预览，断线自动恢复，不经第三方中继。
 - `terminal`: GPUI 内嵌终端 attach hc 终端（本地与远程）、观察与接管、断开后重新 attach。
 - `provider-opencode`: OpenCode Adapter，按统一 Provider 契约提供会话、流式事件、取消、原生权限请求透传与能力声明。
 - `provider-pi`: Pi Adapter，按统一 Provider 契约提供会话、流式事件、取消、会话恢复与能力声明。

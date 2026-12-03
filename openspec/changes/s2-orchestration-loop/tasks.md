@@ -11,6 +11,7 @@
 - [ ] 2.1 实现角色实体（指令中英两版、默认 Provider、默认权限模式、超时）与六个内置模板的首启写入，修改内置模板时复制为用户版本；验证：单元测试确认首启后有六个内置角色，升级内置模板不覆盖用户版本
 - [ ] 2.2 实现委派时的角色解析（显式参数优先、指令语言选择、任务创建时快照指令）与 `provider_unavailable`、`role_timeout_invalid` 校验；验证：单元测试覆盖默认值、覆盖值、修改角色不影响运行中任务、Provider 未安装被拒绝
 - [ ] 2.3 编写六个内置角色的中英指令（含结构化结果输出约定与「角色不提供权限保证」说明）并入库为资源；验证：资源检查脚本确认每个角色两种语言齐全，评审确认指令中无权限承诺
+- [ ] 2.5 实现审查交叉模型：角色备选 Provider / 模型列表，审查委派时避开实现者的组合，无可用备选时标记 `same_model_review`；验证：单元测试覆盖自动换用、显式指定优先、无备选时标记
 - [ ] 2.4 在 `docs/` 中说明角色概念、指令语言与「角色不是权限边界」；验证：文档评审
 
 ## 3. 任务状态机、依赖与上限
@@ -40,10 +41,13 @@
 ## 6. 编排 MCP 端点
 
 - [ ] 6.1 在 daemon 内启动仅监听回环地址的 MCP 端点，实现每会话 token 签发、绑定、失效（不入库、不入日志）与 `mcp_unauthenticated`；验证：集成测试中伪造 token 与任务结束后的 token 均被拒绝，日志扫描测试确认无 token 明文；端口扫描确认无非回环监听
-- [ ] 6.2 实现十个工具的 schema 与 `invalid_arguments`，父任务与 Client 由 token 推导；验证：契约测试对每个工具做合法 / 非法调用，参数中伪造的父任务不生效
+- [ ] 6.2 实现十二个工具的 schema 与 `invalid_arguments`，父任务与 Client 由 token 推导；验证：契约测试对每个工具做合法 / 非法调用，参数中伪造的父任务不生效
 - [ ] 6.3 实现 Client 边界校验（跨 Client 与不存在返回相同错误形状）、cancel_task 后代限制 `task_not_descendant`，确认无任何读写范围校验；验证：集成测试覆盖跨 Client read_thread、取消兄弟任务被拒绝、委派修改 prod Workspace 的任务成功
-- [ ] 6.4 实现 wait_for_task 有界等待（`wait_timeout`）、get_task_status、send_message（steering / 排队 / `steering_unsupported`）、read_thread 分页、get_artifacts；验证：集成测试覆盖等待超时返回、不支持 steering 时排队送达
-- [ ] 6.5 实现 Claude Code 与 Codex Adapter 的 MCP 注入（按 Adapter 能力选择回环 HTTP 或 stdio 桥接），注入失败时降级为仅手动委派；验证：对固定版本的两个 Agent 做冒烟测试，Agent 能列出十个工具
+- [ ] 6.4 实现 wait_for_task 有界等待（`wait_timeout`）、get_task_status、send_message（task_id / thread_id；steering / 排队 / `steering_unsupported`）、read_thread 分页、get_artifacts；验证：集成测试覆盖等待超时返回、不支持 steering 时排队送达、向空闲手动 Thread 发送后开始新回合
+- [ ] 6.7 实现 list_threads / search_threads（按可见范围过滤、分页、只返回元数据与命中片段；search 用 SQLite FTS5）；验证：集成测试中 Client A 的搜索不返回 Client B 内容，结果不含完整历史
+- [ ] 6.8 实现 read_thread 的 `question` 提取（设置中的上下文提取 Provider / 模型、提取上限、每条结论附消息引用、`not_found_in_thread`、使用目标 Thread 所属 Client 账号）；验证：fake Provider 测试覆盖引用附带、无相关内容返回 `not_found_in_thread`、提取结果长度受限
+- [ ] 6.9 实现管理会话与可见范围（默认当前 Client；跨 Client 仅能在 UI 开启、MCP 无法开启、跨 Client 访问写入时间线）；验证：集成测试覆盖 Agent 请求扩大范围被拒、跨 Client 读取留痕、委派子任务归属目标 Workspace 的 Client
+- [ ] 6.5 实现 Claude Code 与 Codex Adapter 的 MCP 注入（按 Adapter 能力选择回环 HTTP 或 stdio 桥接），注入失败时降级为仅手动委派；验证：对固定版本的两个 Agent 做冒烟测试，Agent 能列出十二个工具
 - [ ] 6.6 在 `docs/` 中发布 MCP 工具合同与错误码表；验证：文档由 schema 生成或与 schema 比对的检查通过
 
 ## 7. Task Inspector 与桌面集成
@@ -53,6 +57,7 @@
 - [ ] 7.3 实现任务操作（取消、重跑、重试依赖、跳过依赖）的可用性规则与禁用原因、带数量确认的一键停止入口；验证：视图测试确认 running 任务重跑禁用，一键停止确认框显示正确数量
 - [ ] 7.4 实现父 Thread 内的子任务卡（状态、耗时、结果摘要、文件引用与证据展开、定位到 Inspector）；验证：视图测试中子任务成功后卡片显示结果摘要
 - [ ] 7.5 实现手动委派对话框与角色设置页（默认 Provider、权限模式、超时、指令、指令语言）；验证：视图测试中经手动委派创建的任务与 MCP 委派受相同上限约束，非法超时显示 `role_timeout_invalid` 文案
+- [ ] 7.7 实现 Composer `@thread` 引用（可见范围内选择器、带问题提取、发送前预览 / 编辑 / 移除、时间线展示）与管理会话设置（跨 Client 开关与持续标识）；验证：视图测试覆盖跨 Client Thread 不出现在选择器、提取预览可移除
 - [ ] 7.6 补齐 Task Inspector 中英文案与键盘操作；验证：i18n 缺失 key 检查通过，伪本地化下无截断，主要操作可仅用键盘完成
 
 ## 8. 端到端验收
