@@ -33,6 +33,8 @@ sudo apt install -y gcc g++ clang libfontconfig-dev libwayland-dev \
 cargo build -p regia-desktop
 ```
 
+启动与手动验证步骤见 [docs/desktop-manual-checks.md](docs/desktop-manual-checks.md)。
+
 ## 结构
 
 | crate | 作用 |

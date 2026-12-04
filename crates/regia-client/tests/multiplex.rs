@@ -6,6 +6,37 @@ use tokio::{
 };
 
 #[tokio::test]
+async fn future_daemon_error_preserves_raw_kind_and_details() {
+    let dir = tempfile::Builder::new().prefix("rg").tempdir_in("/tmp").unwrap();
+    let path = dir.path().join("s");
+    let listener = UnixListener::bind(&path).unwrap();
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let (read, mut write) = socket.into_split();
+        let mut lines = BufReader::new(read).lines();
+        let hello: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        let response = json!({"jsonrpc":"2.0","id":hello["id"],"result":{"protocol":{"major":0,"minor":2},"daemon_version":"test","host_id":"00000000-0000-0000-0000-000000000001","capabilities":[]}});
+        write.write_all(format!("{response}\n").as_bytes()).await.unwrap();
+        let request: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        let response = json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32000,"message":"future_error","data":{"kind":"future_error","params":{"id":"abc"},"detail":"diagnostic"}}});
+        write.write_all(format!("{response}\n").as_bytes()).await.unwrap();
+    });
+    let client = Client::new(Transport::Unix(path));
+    let result: Result<Value, _> =
+        tokio::time::timeout(std::time::Duration::from_secs(5), client.request("test", &json!({})))
+            .await
+            .unwrap();
+    let Err(regia_client::Error::Protocol(error)) = result else {
+        panic!("expected protocol error")
+    };
+    assert_eq!(error.kind, regia_protocol::ErrorKind::Unknown);
+    assert_eq!(error.raw_kind.as_deref(), Some("future_error"));
+    assert_eq!(error.params["id"], "abc");
+    assert_eq!(error.detail.as_deref(), Some("diagnostic"));
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn fifty_concurrent_requests_share_one_connection_and_match_ids() {
     let dir = tempfile::Builder::new().prefix("rg").tempdir_in("/tmp").unwrap();
     let path = dir.path().join("s");

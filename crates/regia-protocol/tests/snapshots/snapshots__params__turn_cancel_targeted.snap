@@ -1,0 +1,9 @@
+---
+source: crates/regia-protocol/tests/snapshots.rs
+expression: "TurnCancelParams\n{\n    command_id: command(), thread_id: thread(), expected_turn_id:\n    Some(turn()),\n}"
+---
+{
+  "command_id": "01930000-0000-7000-8000-000000000003",
+  "thread_id": "01930000-0000-7000-8000-000000000001",
+  "expected_turn_id": "01930000-0000-7000-8000-000000000002"
+}

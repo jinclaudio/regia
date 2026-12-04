@@ -45,7 +45,7 @@ fn replay(frames: Vec<Value>) -> (Vec<AdapterEvent>, Vec<Value>) {
     for frame in frames {
         for output in translator.on_frame(frame) {
             match output {
-                Output::Event(event) => events.push(event),
+                Output::Event(event) => events.push(*event),
                 Output::Write(frame) => writes.push(frame),
             }
         }
@@ -64,10 +64,10 @@ fn replay_until_permission(name: &str) -> (Translator, PermissionRequestId, Stri
                 if let EventPayload::PermissionRequest { request_id, tool, .. } = event.payload() {
                     let id = *request_id;
                     let tool = tool.clone();
-                    events.push(event);
+                    events.push(*event);
                     return (translator, id, tool, events);
                 }
-                events.push(event);
+                events.push(*event);
             }
         }
     }
@@ -293,7 +293,7 @@ fn multi_turn_yields_one_turn_end_per_turn() {
         }
         for output in translator.on_frame(frame) {
             if let Output::Event(event) = output {
-                events.push(event);
+                events.push(*event);
             }
         }
     }
@@ -421,7 +421,7 @@ fn interrupt_fixture_ends_turn_as_cancelled() {
     for frame in frames {
         for output in translator.on_frame(frame) {
             match output {
-                Output::Event(event) => events.push(event),
+                Output::Event(event) => events.push(*event),
                 Output::Write(frame) => writes.push(frame),
             }
         }
@@ -807,7 +807,7 @@ fn crash_during_turn_produces_error_and_failed_turn_end() {
         .on_eof(Some(1))
         .into_iter()
         .filter_map(|output| match output {
-            Output::Event(event) => Some(event),
+            Output::Event(event) => Some(*event),
             Output::Write(_) => None,
         })
         .collect();
@@ -876,7 +876,7 @@ fn cancel_acknowledged_then_crash_is_not_cancelled() {
     let mut events = Vec::new();
     for output in translator.on_eof(Some(1)) {
         if let Output::Event(event) = output {
-            events.push(event);
+            events.push(*event);
         }
     }
     assert!(matches!(events[0].payload(), EventPayload::Error { code, .. } if code == "agent_crashed"));
@@ -1630,7 +1630,7 @@ fn only_events(outputs: Vec<Output>) -> Vec<AdapterEvent> {
     outputs
         .into_iter()
         .filter_map(|output| match output {
-            Output::Event(event) => Some(event),
+            Output::Event(event) => Some(*event),
             Output::Write(_) => None,
         })
         .collect()

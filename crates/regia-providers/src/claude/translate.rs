@@ -76,8 +76,14 @@ use super::wire::{Classified, ContentBlock, PROVIDER_ID, PermissionAsk, ResultOu
 /// 翻译层的产物：需要发出的事件，或需要写回 Claude Code stdin 的控制帧。
 #[derive(Debug, Clone, PartialEq)]
 pub enum Output {
-    Event(AdapterEvent),
+    Event(Box<AdapterEvent>),
     Write(Value),
+}
+
+impl Output {
+    fn event(event: AdapterEvent) -> Self {
+        Self::Event(Box::new(event))
+    }
 }
 
 /// 已登记的一次 interrupt。
@@ -393,7 +399,7 @@ impl Translator {
             EventPayload::PermissionResolved { request_id, decision },
             Some(NativeEvent::new(PROVIDER_ID, frame.clone())),
         );
-        Ok(vec![Output::Event(resolved), Output::Write(frame)])
+        Ok(vec![Output::event(resolved), Output::Write(frame)])
     }
 
     /// 处理一帧原生 JSON。回合生命周期帧走集中转移，其余帧按当前归属上报。
@@ -441,7 +447,7 @@ impl Translator {
                 has_unknown,
                 file_changes,
             } => self.on_tool_results(results, file_changes, has_unknown, raw),
-            Classified::PermissionAsk(ask) => self.on_permission(ask, raw),
+            Classified::PermissionAsk(ask) => self.on_permission(*ask, raw),
             Classified::Unmapped => {
                 let turn_id = self.frame_owner(&raw, None);
                 vec![self.unmapped(turn_id, raw)]
@@ -514,7 +520,7 @@ impl Translator {
                 "request_id": native_request_id,
             }),
         );
-        vec![Output::Event(AdapterEvent::new(
+        vec![Output::event(AdapterEvent::new(
             pending.turn_id,
             EventPayload::PermissionResolved {
                 request_id,
@@ -603,7 +609,7 @@ impl Translator {
         if let Some(usage) = usage
             && (usage.input_tokens.is_some() || usage.output_tokens.is_some() || usage.cost_usd.is_some())
         {
-            outputs.push(Output::Event(AdapterEvent::for_turn(
+            outputs.push(Output::event(AdapterEvent::for_turn(
                 turn_id,
                 EventPayload::Usage {
                     input_tokens: usage.input_tokens,
@@ -614,7 +620,7 @@ impl Translator {
             )));
         }
         if final_outcome == TurnOutcome::Failed {
-            outputs.push(Output::Event(AdapterEvent::for_turn(
+            outputs.push(Output::event(AdapterEvent::for_turn(
                 turn_id,
                 EventPayload::Error {
                     code: "claude_result_error".to_owned(),
@@ -623,7 +629,7 @@ impl Translator {
                 Some(native.clone()),
             )));
         }
-        outputs.push(Output::Event(AdapterEvent::for_turn(
+        outputs.push(Output::event(AdapterEvent::for_turn(
             turn_id,
             EventPayload::TurnEnd {
                 outcome: final_outcome,
@@ -650,7 +656,7 @@ impl Translator {
             "type": "regia_interrupt_unacknowledged",
             "turn_id": turn_id.to_string(),
         });
-        vec![Output::Event(AdapterEvent::session_level(
+        vec![Output::event(AdapterEvent::session_level(
             EventPayload::Error {
                 code: "interrupt_unacknowledged".to_owned(),
                 detail: Some("claude did not acknowledge the interrupt before the turn ended".to_owned()),
@@ -699,7 +705,7 @@ impl Translator {
         };
         if unwinding {
             // 该回合的终点已经按真实 result 发出过了。
-            return vec![Output::Event(AdapterEvent::session_level(
+            return vec![Output::event(AdapterEvent::session_level(
                 error,
                 Some(NativeEvent::new(PROVIDER_ID, raw)),
             ))];
@@ -733,7 +739,7 @@ impl Translator {
         }
         self.native_id = Some(id.clone());
         self.announced = true;
-        vec![Output::Event(AdapterEvent::native_session_assigned(
+        vec![Output::event(AdapterEvent::native_session_assigned(
             id,
             PROVIDER_ID,
             raw,
@@ -810,7 +816,7 @@ impl Translator {
             } else {
                 ToolStatus::Completed
             };
-            outputs.push(Output::Event(AdapterEvent::new(
+            outputs.push(Output::event(AdapterEvent::new(
                 turn_id,
                 EventPayload::ToolUpdate {
                     call_id: result.call_id,
@@ -821,7 +827,7 @@ impl Translator {
             )));
             if observed && turn_id.is_some() && turn_id == active {
                 for change in file_changes.iter().filter(|change| change.call_id == call_id) {
-                    outputs.push(Output::Event(AdapterEvent::new(
+                    outputs.push(Output::event(AdapterEvent::new(
                         turn_id,
                         EventPayload::FileChange {
                             path: change.path.clone(),
@@ -855,7 +861,7 @@ impl Translator {
             },
             Some(NativeEvent::new(PROVIDER_ID, raw)),
         );
-        vec![Output::Event(event)]
+        vec![Output::event(event)]
     }
 
     /// 一帧的原生标识：`hook_id`、`api_message_id`、`message.id`、`tool_use_id`。
@@ -942,7 +948,7 @@ impl Translator {
 
     /// 回合内事件。
     fn turn_output(&self, turn_id: Option<TurnId>, payload: EventPayload, raw: Value) -> Output {
-        Output::Event(AdapterEvent::new(
+        Output::event(AdapterEvent::new(
             turn_id,
             payload,
             Some(NativeEvent::new(PROVIDER_ID, raw)),
@@ -950,7 +956,7 @@ impl Translator {
     }
 
     fn unmapped(&self, turn_id: Option<TurnId>, raw: Value) -> Output {
-        Output::Event(AdapterEvent::unmapped(turn_id, PROVIDER_ID, raw))
+        Output::event(AdapterEvent::unmapped(turn_id, PROVIDER_ID, raw))
     }
 
     /// 会话声明的能力（`Session` 用它做门控）。
@@ -966,7 +972,7 @@ impl Translator {
 
 /// 用固定回合构造事件（`on_eof` / 超时收尾在清空槽位之后仍需归属）。
 fn turn_event(turn_id: TurnId, payload: EventPayload, raw: Value) -> Output {
-    Output::Event(AdapterEvent::for_turn(
+    Output::event(AdapterEvent::for_turn(
         turn_id,
         payload,
         Some(NativeEvent::new(PROVIDER_ID, raw)),

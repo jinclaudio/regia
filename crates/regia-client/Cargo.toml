@@ -19,6 +19,7 @@ regia-storage.workspace = true
 regia-providers.workspace = true
 tempfile = "3"
 tokio-util = { version = "0.7", features = ["rt"] }
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

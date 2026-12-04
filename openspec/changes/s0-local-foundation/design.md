@@ -169,6 +169,8 @@ rusqlite（bundled）+ WAL，单写线程（专用 OS 线程 + 通道），读�
 - 依据：用户在本机（KDE Wayland + fcitx5）使用 Zed 1.31.0 可正常输入中文，GPUI 平台层 IME 已被实证；spike 只需确认 gpui-pre 0.3.15 快照同样可用。
 - AI 实现辅助：项目内置官方 skill `.agents/skills/gpui-kit`（含 Coding Guides 与 GPUI 机制参考）与 `gpui-kit-design-guides`，版本与依赖一致。实现 Agent 写 UI 代码前必须读 Coding Guides 的 "Rules for coding agents" 与相关 reference，界面改动先读 Design Guides；对照本地 `.refs/gpui-kit/examples`（stream-markdown、large-text、dock、input、editor 等）编写。API 以编译器与 gpui-kit 源码为准。优先使用高层组件（Input、List/虚拟列表、Dock、Sidebar），少写底层 Element。
 - Spike 结果（2026-12-03）：gpui-kit `bdf3987` 的 `input` 示例（gpui-pre 0.3.15）在 KDE Wayland + fcitx5 下中文输入、预编辑与候选框定位全部正常（用户实测）。gpui-pre 0.3.15 需要 Rust ≥ 1.97 级别的新 API（`trim_prefix`），项目工具链固定为 1.100。
+- Spike 结果（2026-12-04，`regia-desktop` 自身）：窗口、`TitleBar`、`MessageScroller` 虚拟列表、`Input`/`TextareaState`、Sheet、`StatusBar` 均可编译并渲染（KDE Wayland 实机截图确认）。流式 2,000 行在 headless 渲染器里测得 p95 = 2.3ms，此指标不包含接收队列和实际窗口呈现，不能作为端到端延迟验收。已知限制：纯 X11/XWayland 后端下窗口只渲染首帧、后续唤醒不推进事件循环（Wayland 正常）；S0 的桌面验收仅限 Wayland，X11 问题延后至 S5 platform-support。
+- 流式延迟按虚拟列表块粒度采样，包含 overscan：一帧中增量所涉块至少有一个 prepaint，且该帧所有被 prepaint 的所涉块，其已解析前缀均覆盖增量在该块中的片段时，在该帧提交后确认；虚拟化掉的块不要求绘制。用户滚离尾部且增量所涉块持续 2 秒没有 prepaint 时，单独计为不可见，不计入延迟分位数，也不算确认。日志须分别输出确认数和不可见数，二者互斥；不得为采样强制绘制视口外块。分位数基于真实窗口的确认样本计算。
 - 可选后端 `gpui-fast`（longbridge 的 GPUI 分支）暂不启用，S0 后按性能需要评估。
 - 回退：spike 中若 IME 失败或 AI 反复无法写出可编译的 GPUI 代码，评估 Dioxus 桌面版。daemon/UI 已分离，回退只影响 `regia-desktop`。结论记录在本文档。
 

@@ -1317,6 +1317,93 @@ impl Store {
         Ok(CommandReservation::Reserved)
     }
 
+    /// Atomically reserve a create command and record its thread identifier.
+    pub fn reserve_create(&mut self, command_id: &str, thread_id: ThreadId, now_ms: i64) -> Result<CommandReservation> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let stored: Option<(String, String)> = tx
+            .query_row(
+                "SELECT method, result_json FROM commands WHERE command_id = ?1",
+                [command_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((method, raw)) = stored {
+            if method != "thread.create" {
+                return Err(StorageError::CommandIdConflict {
+                    command_id: command_id.to_owned(),
+                    requested: "thread.create".to_owned(),
+                    stored: method,
+                });
+            }
+            return if raw == COMMAND_PENDING {
+                Ok(CommandReservation::Pending)
+            } else {
+                Ok(CommandReservation::Completed(serde_json::from_str(&raw)?))
+            };
+        }
+        tx.execute(
+            "INSERT INTO commands (command_id, method, result_json, created_ms) VALUES (?1, 'thread.create', ?2, ?3)",
+            params![command_id, COMMAND_PENDING, now_ms],
+        )?;
+        tx.execute(
+            "INSERT INTO create_reservations (command_id, thread_id) VALUES (?1, ?2)",
+            params![command_id, thread_id.to_string()],
+        )?;
+        tx.commit()?;
+        Ok(CommandReservation::Reserved)
+    }
+
+    /// Commit the thread and the replayable result together.
+    pub fn create_thread_and_complete(&mut self, command_id: &str, info: &ThreadInfo) -> Result<Value> {
+        let title = self.redacted_opt(info.title.as_deref());
+        let mut stored_info = info.clone();
+        stored_info.title = title.clone();
+        let mut value = serde_json::to_value(regia_protocol::methods::ThreadCreateResult { thread: stored_info })?;
+        self.redactor.redact_json(&mut value);
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute("INSERT INTO threads (thread_id, provider, cwd, title, status, created_ms, last_activity_ms, last_thread_seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)", params![info.thread_id.to_string(), info.provider, info.cwd, title, status_str(info.status), info.created_ms, info.last_activity_ms])?;
+        let changed = tx.execute("UPDATE commands SET result_json = ?2 WHERE command_id = ?1 AND method = 'thread.create' AND result_json = ?3 AND EXISTS (SELECT 1 FROM create_reservations WHERE command_id = ?1 AND thread_id = ?4)", params![command_id, value.to_string(), COMMAND_PENDING, info.thread_id.to_string()])?;
+        if changed != 1 {
+            return Err(StorageError::Corrupt(
+                "create reservation missing or already completed".into(),
+            ));
+        }
+        tx.commit()?;
+        Ok(value)
+    }
+
+    /// Resolve reservations left behind by a previous daemon process.
+    pub fn recover_pending_creates(&mut self) -> Result<()> {
+        let pending: Vec<(String, Option<String>)> = {
+            let mut statement = self.conn.prepare("SELECT c.command_id, r.thread_id FROM commands c LEFT JOIN create_reservations r ON r.command_id = c.command_id WHERE c.method = 'thread.create' AND c.result_json = ?1")?;
+            let rows = statement.query_map([COMMAND_PENDING], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        for (command_id, thread_id) in pending {
+            let thread = if let Some(thread_id) = thread_id {
+                let thread_id: ThreadId = serde_json::from_value(Value::String(thread_id))?;
+                self.thread(thread_id)?
+            } else {
+                // Older databases did not record the create-to-thread link. If any
+                // threads exist we cannot prove whether one belongs to this command.
+                let count: i64 = self
+                    .conn
+                    .query_row("SELECT count(*) FROM threads", [], |row| row.get(0))?;
+                if count != 0 {
+                    continue;
+                }
+                None
+            };
+            let value = if let Some(thread) = thread {
+                serde_json::to_value(regia_protocol::methods::ThreadCreateResult { thread })?
+            } else {
+                serde_json::json!({"__regia_command_error": regia_protocol::ProtocolError::new(regia_protocol::ErrorKind::Internal).param("reason", "create_interrupted_before_commit")})
+            };
+            self.complete_command(&command_id, "thread.create", &value)?;
+        }
+        Ok(())
+    }
+
     /// Complete a reservation and return the actual redacted value that will be replayed.
     pub fn complete_command(&mut self, command_id: &str, method: &str, result: &Value) -> Result<Value> {
         let mut value = result.clone();

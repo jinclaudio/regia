@@ -35,7 +35,7 @@ Agent 输出、代码、日志与原始诊断信息 MUST 原样显示，不经�
 - **THEN** 回答原样显示
 
 ### Requirement: CJK 输入与显示
-Composer SHALL 在 Linux（X11 与 Wayland）下支持 fcitx5 与 ibus 的中文输入，包括预编辑文本显示与候选框跟随光标；中文字体缺失时 SHALL 回退到系统 CJK 字体。
+Composer SHALL 在 Linux（X11 与 Wayland）下支持 fcitx5 与 ibus 的中文输入，包括预编辑文本显示与候选框跟随光标；中文字体缺失时 SHALL 回退到系统 CJK 字体。S0 仅验收 Wayland，X11 支持延后至 S5 platform-support。
 
 #### Scenario: 拼音输入
 - **WHEN** 用户在 Composer 中用 fcitx5 输入拼音并选择候选词

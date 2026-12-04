@@ -36,6 +36,11 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v7", "serde"] }
 insta = { version = "1", features = ["json"] }
+gpui-kit = { version = "0.12", default-features = true }
+async-channel = "2.3"
+fluent-bundle = "0.16"
+unic-langid = "0.9"
+sys-locale = "0.3"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

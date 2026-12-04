@@ -142,7 +142,7 @@ pub enum Classified {
         file_changes: Vec<FileChangeBlock>,
     },
     /// 原生权限请求。
-    PermissionAsk(PermissionAsk),
+    PermissionAsk(Box<PermissionAsk>),
     /// 我们发出的控制请求的回执（interrupt 等）。
     ///
     /// `subtype` 只有 `success` 才算确认；`error`（或缺失）不是确认。
@@ -584,14 +584,14 @@ fn classify_control_request(frame: &Value) -> Classified {
         .get("permission_suggestions")
         .cloned()
         .unwrap_or_else(|| json!([]));
-    Classified::PermissionAsk(PermissionAsk {
+    Classified::PermissionAsk(Box::new(PermissionAsk {
         request_id: request_id.to_owned(),
         tool: tool.to_owned(),
         input: request.get("input").cloned().unwrap_or_else(|| json!({})),
         parsed_suggestions: parse_suggestions(&suggestions),
         suggestions,
         tool_use_id: string_at(request, &["tool_use_id"]).map(str::to_owned),
-    })
+    }))
 }
 
 /// 原生审批建议的封闭形状（Claude Code 2.1.335 协议定义）。

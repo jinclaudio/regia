@@ -40,6 +40,7 @@ impl StorageWriter {
                         .as_millis()
                         .min(i64::MAX as u128) as i64;
                     store.recover_interrupted(now, "daemon_restart")?;
+                    store.recover_pending_creates()?;
                     Ok(store)
                 });
                 match result {
@@ -202,7 +203,10 @@ fn provider_rejected_send(error: &ProviderError) -> bool {
         | ProviderError::AlreadyDecided { .. }
         | ProviderError::UnknownSession { .. }
         | ProviderError::SessionBusy { .. } => true,
-        ProviderError::Unavailable { .. } | ProviderError::Crashed { .. } | ProviderError::Internal { .. } => false,
+        ProviderError::Unavailable { .. }
+        | ProviderError::CancelNotRegistered { .. }
+        | ProviderError::Crashed { .. }
+        | ProviderError::Internal { .. } => false,
     }
 }
 
@@ -337,6 +341,16 @@ impl Core {
     }
 
     pub async fn create_thread(&self, provider: &str, cwd: PathBuf, title: Option<String>) -> Result<ThreadInfo> {
+        self.create_thread_inner(provider, cwd, title, None).await
+    }
+
+    async fn create_thread_inner(
+        &self,
+        provider: &str,
+        cwd: PathBuf,
+        title: Option<String>,
+        command: Option<(String, ThreadId)>,
+    ) -> Result<ThreadInfo> {
         let _setup = self.setup.read().await;
         if self.stopping.load(std::sync::atomic::Ordering::Acquire) {
             return Err(regia_protocol::ProtocolError::new(regia_protocol::ErrorKind::ShuttingDown).into());
@@ -360,7 +374,7 @@ impl Core {
         };
         let now = now_ms();
         let info = ThreadInfo {
-            thread_id: ThreadId::new(),
+            thread_id: command.as_ref().map_or_else(ThreadId::new, |(_, id)| *id),
             provider: provider.to_owned(),
             cwd: cwd.to_string_lossy().into_owned(),
             title,
@@ -371,6 +385,17 @@ impl Core {
             last_thread_seq: 0,
         };
         let copy = info.clone();
+        if let Some((id, _)) = command {
+            let saved = self
+                .store
+                .execute(move |store| store.create_thread_and_complete(&id, &copy))
+                .await?;
+            let result: regia_protocol::methods::ThreadCreateResult = serde_json::from_value(saved)?;
+            if let Err(error) = self.install_session(info.thread_id, provider.to_owned(), session).await {
+                tracing::warn!(%error, "created thread session installation failed");
+            }
+            return Ok(result.thread);
+        }
         self.store.execute(move |store| store.create_thread(&copy)).await?;
         self.install_session(info.thread_id, provider.to_owned(), session)
             .await?;
@@ -1197,8 +1222,21 @@ impl Core {
         let id = params.command_id.to_string();
         let command = self.command_lock(&id).await;
         let _guard = command.lock().await;
-        if let Some(result) = self.previous_command(&id, "thread.create").await? {
-            return Ok(result);
+        let thread_id = ThreadId::new();
+        let key = id.clone();
+        match self
+            .store
+            .execute(move |store| store.reserve_create(&key, thread_id, now_ms()))
+            .await?
+        {
+            regia_storage::CommandReservation::Reserved => {}
+            regia_storage::CommandReservation::Pending => return Err(CommandOutcomeUnknown { command_id: id }.into()),
+            regia_storage::CommandReservation::Completed(value) => {
+                if let Some(error) = value.get("__regia_command_error") {
+                    return Err(serde_json::from_value::<regia_protocol::ProtocolError>(error.clone())?.into());
+                }
+                return Ok(serde_json::from_value(value)?);
+            }
         }
         if !std::path::Path::new(&params.cwd).is_dir() {
             let error = regia_protocol::ProtocolError::new(regia_protocol::ErrorKind::WorkspaceNotFound)
@@ -1215,7 +1253,12 @@ impl Core {
             return Err(error.into());
         }
         let thread = match self
-            .create_thread(&params.provider, params.cwd.into(), params.title)
+            .create_thread_inner(
+                &params.provider,
+                params.cwd.into(),
+                params.title,
+                Some((id.clone(), thread_id)),
+            )
             .await
         {
             Ok(thread) => thread,
@@ -1224,8 +1267,7 @@ impl Core {
                 return Err(error);
             }
         };
-        let result = regia_protocol::methods::ThreadCreateResult { thread };
-        self.save_command(id, "thread.create", &result).await
+        Ok(regia_protocol::methods::ThreadCreateResult { thread })
     }
 
     pub async fn send_command(
@@ -1334,20 +1376,39 @@ impl Core {
             .execute(move |store| store.running_turn(thread))
             .await?
             .map(|turn| turn.turn_id);
-        if let Err(error) = self.cancel(thread).await {
-            if matches!(error.downcast_ref::<ProviderError>(), Some(ProviderError::NoActiveTurn))
-                || matches!(
-                    error.downcast_ref::<regia_storage::StorageError>(),
-                    Some(regia_storage::StorageError::ThreadNotFound(_))
+        let cancellation = if let Some(expected) = params.expected_turn_id {
+            let session = self
+                .sessions
+                .lock()
+                .await
+                .get(&thread)
+                .map(|managed| managed.session.clone());
+            match session {
+                Some(session) => session.cancel_turn(expected).await.map_err(anyhow::Error::from),
+                None => Err(ProviderError::TurnNotRunning { turn_id: expected }.into()),
+            }
+        } else {
+            self.cancel(thread).await
+        };
+        if let Err(error) = cancellation {
+            if matches!(
+                error.downcast_ref::<ProviderError>(),
+                Some(
+                    ProviderError::NoActiveTurn
+                        | ProviderError::TurnNotRunning { .. }
+                        | ProviderError::CancelNotRegistered { .. }
                 )
-            {
+            ) || matches!(
+                error.downcast_ref::<regia_storage::StorageError>(),
+                Some(regia_storage::StorageError::ThreadNotFound(_))
+            ) {
                 self.save_known_error(&id, "turn.cancel", &error).await?;
             }
             return Err(error);
         }
         let result = regia_protocol::methods::TurnCancelResult {
             cancelled: true,
-            turn_id,
+            turn_id: params.expected_turn_id.or(turn_id),
         };
         self.save_command(id, "turn.cancel", &result).await
     }
@@ -1456,6 +1517,71 @@ mod tests {
         ] {
             assert!(!provider_rejected_send(&error), "{error:?}");
         }
+    }
+
+    #[derive(Debug)]
+    struct RejectCancelDriver {
+        _events: regia_providers::EventChannel,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl regia_providers::SessionDriver for RejectCancelDriver {
+        fn capabilities(&self) -> regia_providers::Capabilities {
+            regia_providers::Capabilities::new([regia_providers::Capability::Cancel])
+        }
+        fn native_session_id(&self) -> Option<regia_protocol::ids::NativeSessionId> {
+            None
+        }
+        async fn send(&self, _: TurnId, _: TurnInput) -> std::result::Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn cancel(&self, _: Option<TurnId>) -> std::result::Result<(), ProviderError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(ProviderError::CancelNotRegistered {
+                detail: "provider stopped".into(),
+            })
+        }
+        async fn respond_permission(
+            &self,
+            _: PermissionRequestId,
+            _: PermissionDecision,
+        ) -> std::result::Result<(), ProviderError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn cancellation_rejected_before_registration_is_replayed() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::open(dir.path().join("db"), vec![Arc::new(FakeAdapter::new())])
+            .await
+            .unwrap();
+        let thread = core.create_thread("fake", dir.path().to_owned(), None).await.unwrap();
+        let (events, stream) = regia_providers::EventChannel::pair();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let driver = Arc::new(RejectCancelDriver {
+            _events: events,
+            calls: calls.clone(),
+        });
+        core.install_session(
+            thread.thread_id,
+            "fake".into(),
+            Session::new(driver, stream, dir.path().to_owned()),
+        )
+        .await
+        .unwrap();
+        let params = regia_protocol::methods::TurnCancelParams {
+            command_id: regia_protocol::ids::CommandId::new(),
+            thread_id: thread.thread_id,
+            expected_turn_id: Some(TurnId::new()),
+        };
+        let first = core.cancel_command(params.clone()).await.unwrap_err();
+        let first: regia_protocol::ProtocolError = first.downcast_ref::<ProviderError>().unwrap().clone().into();
+        let second = core.cancel_command(params).await.unwrap_err();
+        assert_eq!(second.downcast_ref::<regia_protocol::ProtocolError>().unwrap(), &first);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        core.shutdown().await.unwrap();
     }
 
     #[derive(Debug)]

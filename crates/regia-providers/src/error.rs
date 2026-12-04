@@ -39,6 +39,9 @@ pub enum ProviderError {
     /// 该原生会话已被另一个活跃会话独占（同一 id 同时只能有一个 worker）。
     #[error("native session {native_session_id} is already in use")]
     SessionBusy { native_session_id: String },
+    /// Provider 在登记取消前已拒绝请求。
+    #[error("provider unavailable: {detail}")]
+    CancelNotRegistered { detail: String },
     /// Agent 进程或连接不可用。
     #[error("provider unavailable: {detail}")]
     Unavailable { detail: String },
@@ -78,7 +81,9 @@ impl ProviderError {
             ProviderError::AlreadyDecided { .. } => ErrorKind::AlreadyDecided,
             ProviderError::UnknownSession { .. } => ErrorKind::NotFound,
             ProviderError::SessionBusy { .. } => ErrorKind::SessionBusy,
-            ProviderError::Unavailable { .. } | ProviderError::Crashed { .. } => ErrorKind::ProviderUnavailable,
+            ProviderError::Unavailable { .. }
+            | ProviderError::CancelNotRegistered { .. }
+            | ProviderError::Crashed { .. } => ErrorKind::ProviderUnavailable,
             ProviderError::Internal { .. } => ErrorKind::Internal,
         }
     }
@@ -114,6 +119,7 @@ impl From<ProviderError> for regia_protocol::ProtocolError {
             }
             ProviderError::Internal { detail }
             | ProviderError::Unavailable { detail }
+            | ProviderError::CancelNotRegistered { detail }
             | ProviderError::Crashed { detail: Some(detail) } => {
                 out = out.detail(detail.clone());
             }

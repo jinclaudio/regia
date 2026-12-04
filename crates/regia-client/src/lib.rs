@@ -23,13 +23,16 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, Lines},
     net::UnixStream,
     process::{Child, Command},
-    sync::{Notify, OnceCell, mpsc, oneshot},
+    sync::{Notify, OnceCell, mpsc, oneshot, watch},
 };
 
 /// Errors returned by the client.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    /// The transport closed or could not be opened.
+    /// The Unix socket could not be connected.
+    #[error("connect failed: {0}")]
+    Connect(String),
+    /// The transport closed after opening.
     #[error("disconnected: {0}")]
     Disconnected(String),
     /// The daemon returned a structured protocol error.
@@ -78,6 +81,14 @@ impl Default for Backoff {
         }
     }
 }
+/// Health of the shared connection and its active subscription.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionHealth {
+    Disconnected,
+    Connected,
+    Subscribed(u64),
+}
+
 /// A cloneable client. All clones share one connection and one active subscription.
 #[derive(Debug, Clone)]
 pub struct Client {
@@ -91,6 +102,7 @@ struct Inner {
     subscribe_timeout: Duration,
     max_events: usize,
     max_bytes: usize,
+    health: watch::Sender<ConnectionHealth>,
     sender: OnceCell<mpsc::UnboundedSender<Action>>,
 }
 impl Client {
@@ -104,6 +116,7 @@ impl Client {
                 subscribe_timeout: Duration::from_secs(10),
                 max_events: 4096,
                 max_bytes: 32 * 1024 * 1024,
+                health: watch::channel(ConnectionHealth::Disconnected).0,
                 sender: OnceCell::new(),
             }),
         }
@@ -135,6 +148,10 @@ impl Client {
         inner.max_bytes = bytes;
         self
     }
+    /// Observe actual connection and subscription recovery state.
+    pub fn health(&self) -> watch::Receiver<ConnectionHealth> {
+        self.inner.health.subscribe()
+    }
     async fn sender(&self) -> &mpsc::UnboundedSender<Action> {
         self.inner
             .sender
@@ -145,6 +162,7 @@ impl Client {
                     self.inner.backoff,
                     self.inner.handshake_timeout,
                     self.inner.subscribe_timeout,
+                    self.inner.health.clone(),
                     rx,
                 ));
                 tx
@@ -153,15 +171,20 @@ impl Client {
     }
     async fn call(&self, method: &str, params: Value) -> Result<Value, Error> {
         let (tx, rx) = oneshot::channel();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         self.sender()
             .await
             .send(Action::Request {
                 method: method.into(),
                 params,
+                deadline,
                 reply: tx,
             })
             .map_err(disconnected)?;
-        rx.await.map_err(disconnected)?
+        tokio::time::timeout_at(deadline, rx)
+            .await
+            .map_err(|_| disconnected("request timeout"))?
+            .map_err(disconnected)?
     }
     /// Establish the connection and return its handshake result.
     pub async fn hello(&self) -> Result<HelloResult, Error> {
@@ -337,6 +360,7 @@ enum Action {
     Request {
         method: String,
         params: Value,
+        deadline: tokio::time::Instant,
         reply: Reply,
     },
     Subscribe {
@@ -360,7 +384,11 @@ struct ActiveSubscription {
     confirmed_generation: Option<u64>,
 }
 enum Pending {
-    Request(Reply),
+    Request {
+        reply: Reply,
+        deadline: tokio::time::Instant,
+        generation: u64,
+    },
     Subscribe(u64),
 }
 type Reader = Box<dyn AsyncRead + Send + Unpin>;
@@ -374,7 +402,9 @@ impl Connection {
     async fn open(transport: &Transport) -> Result<Self, Error> {
         let (reader, writer, child): (Reader, Writer, Option<Child>) = match transport {
             Transport::Unix(path) => {
-                let stream = UnixStream::connect(path).await.map_err(disconnected)?;
+                let stream = UnixStream::connect(path)
+                    .await
+                    .map_err(|error| Error::Connect(error.to_string()))?;
                 let (r, w) = stream.into_split();
                 (Box::new(r), Box::new(w), None)
             }
@@ -406,7 +436,10 @@ impl Connection {
     async fn send(&mut self, id: i64, method: &str, params: &impl Serialize) -> Result<(), Error> {
         let mut line = serde_json::to_vec(&Request::new(RequestId::Num(id), method, params)?)?;
         line.push(b'\n');
-        self.writer.write_all(&line).await.map_err(disconnected)
+        tokio::time::timeout(Duration::from_secs(10), self.writer.write_all(&line))
+            .await
+            .map_err(|_| disconnected("write timeout"))?
+            .map_err(disconnected)
     }
     async fn next(&mut self) -> Result<Message, Error> {
         let line = self
@@ -476,6 +509,7 @@ async fn run(
     backoff: Backoff,
     handshake_timeout: Duration,
     subscribe_timeout: Duration,
+    health: watch::Sender<ConnectionHealth>,
     mut actions: mpsc::UnboundedReceiver<Action>,
 ) {
     let mut connection: Option<Connection> = None;
@@ -485,8 +519,27 @@ async fn run(
     let mut subscription: Option<ActiveSubscription> = None;
     let mut id = 1_i64;
     let mut last_generation = 0_u64;
+    let mut connection_generation = 0_u64;
     let mut delay = backoff.initial.min(backoff.maximum);
     loop {
+        let current = if connection.is_none() {
+            ConnectionHealth::Disconnected
+        } else if subscription
+            .as_ref()
+            .is_some_and(|s| s.confirmed_generation.is_some() && s.deadline.is_none() && !s.paused)
+        {
+            ConnectionHealth::Subscribed(connection_generation)
+        } else {
+            ConnectionHealth::Connected
+        };
+        health.send_if_modified(|previous| {
+            if *previous == current {
+                false
+            } else {
+                *previous = current;
+                true
+            }
+        });
         if connection.is_none()
             && subscription
                 .as_ref()
@@ -522,6 +575,7 @@ async fn run(
                 };
                 match connect_interruptible(&transport, handshake_timeout, &mut actions, &mut queued).await {
                     Ok((c, h)) => {
+                        connection_generation = connection_generation.saturating_add(1);
                         connection = Some(c);
                         hello = Some(h);
                         last_generation = 0;
@@ -543,6 +597,7 @@ async fn run(
                     &mut id,
                     &mut last_generation,
                     subscribe_timeout,
+                    connection_generation,
                 )
                 .await
                 .is_err()
@@ -568,6 +623,7 @@ async fn run(
                     let params = serde_json::json!({"after_host_seq": cursor});
                     if c.send(id, methods::EVENTS_SUBSCRIBE, &params).await.is_ok() {
                         pending.insert(id, Pending::Subscribe(id as u64));
+                        connection_generation = connection_generation.saturating_add(1);
                         connection = Some(c);
                         hello = Some(h);
                         delay = backoff.initial.min(backoff.maximum);
@@ -590,16 +646,25 @@ async fn run(
             delay = delay.saturating_mul(2).min(backoff.maximum);
             continue;
         }
+        if pending.values().any(|p| matches!(p, Pending::Request { deadline, generation, .. } if *generation == connection_generation && *deadline <= tokio::time::Instant::now())) {
+            connection = None;
+            fail_pending(&mut pending);
+            continue;
+        }
         let c = connection.as_mut().unwrap();
         tokio::select! {
             action = async { if let Some(action) = queued.pop_front() { Some(action) } else { actions.recv().await } } => match action {
-                Some(action) => { if handle(action, c, hello.as_ref().unwrap(), &mut pending, &mut subscription, &mut id, &mut last_generation, subscribe_timeout).await.is_err() { connection = None; fail_pending(&mut pending); } }
+                Some(action) => {
+                    if pending.values().any(|p| matches!(p, Pending::Request { deadline, generation, .. } if *generation == connection_generation && *deadline <= tokio::time::Instant::now())) {
+                        queued.push_front(action); connection = None; fail_pending(&mut pending);
+                    } else if handle(action, c, hello.as_ref().unwrap(), &mut pending, &mut subscription, &mut id, &mut last_generation, subscribe_timeout, connection_generation).await.is_err() { connection = None; fail_pending(&mut pending); }
+                }
                 None => break,
             },
             message = c.next() => match message {
                 Ok(Message::Response(response)) => if let RequestId::Num(n) = response.id && let Some(p) = pending.remove(&n) {
                     match p {
-                        Pending::Request(reply) => { let result = if let Some(error) = response.error { Err(Error::Protocol(error.data)) } else { response.result.ok_or_else(|| disconnected("missing result")) }; let _ = reply.send(result); }
+                        Pending::Request { reply, .. } => { let result = if let Some(error) = response.error { Err(Error::Protocol(error.data)) } else { response.result.ok_or_else(|| disconnected("missing result")) }; let _ = reply.send(result); }
                         Pending::Subscribe(request_id) => if let Some(s) = subscription.as_mut() && s.request_id == request_id as i64 {
                             if response.error.is_some() { s.queue.state.lock().unwrap().closed = true; s.queue.notify.notify_one(); subscription = None; }
                             else if let Some(value) = response.result {
@@ -630,9 +695,19 @@ async fn run(
                 Ok(_) => {},
                 Err(_) => { connection = None; fail_pending(&mut pending); }
             },
+            _ = async { match pending.values().filter_map(|p| match p { Pending::Request { deadline, generation, .. } if *generation == connection_generation => Some(*deadline), _ => None }).min() { Some(deadline) => tokio::time::sleep_until(deadline).await, None => std::future::pending().await } } => {
+                let now = tokio::time::Instant::now();
+                let expired: Vec<_> = pending.iter().filter_map(|(id, p)| match p { Pending::Request { deadline, generation, .. } if *generation == connection_generation && *deadline <= now => Some(*id), _ => None }).collect();
+                if !expired.is_empty() {
+                    for id in expired { if let Some(Pending::Request { reply, .. }) = pending.remove(&id) { let _ = reply.send(Err(disconnected("request timeout"))); } }
+                    connection = None;
+                    fail_pending(&mut pending);
+                }
+            }
             _ = async { match subscription.as_ref().and_then(|s| s.deadline) { Some(deadline) => tokio::time::sleep_until(deadline).await, None => std::future::pending().await } } => { connection = None; fail_pending(&mut pending); }
         }
     }
+    health.send_replace(ConnectionHealth::Disconnected);
     fail_pending(&mut pending);
     if let Some(s) = subscription {
         s.queue.state.lock().unwrap().closed = true;
@@ -653,7 +728,7 @@ fn reject(action: Action, error: Error) {
 }
 fn fail_pending(pending: &mut HashMap<i64, Pending>) {
     for (_, p) in pending.drain() {
-        if let Pending::Request(reply) = p {
+        if let Pending::Request { reply, .. } = p {
             let _ = reply.send(Err(disconnected("connection closed")));
         }
     }
@@ -668,19 +743,65 @@ async fn handle(
     id: &mut i64,
     last_generation: &mut u64,
     subscribe_timeout: Duration,
+    connection_generation: u64,
 ) -> Result<(), Error> {
     match action {
-        Action::Request { method, params, reply } => {
+        Action::Request {
+            method,
+            params,
+            deadline,
+            reply,
+        } => {
+            if reply.is_closed() || deadline <= tokio::time::Instant::now() {
+                let _ = reply.send(Err(disconnected("request timeout")));
+                return Ok(());
+            }
             if method == methods::HELLO {
                 let _ = reply.send(serde_json::to_value(hello).map_err(Error::from));
                 return Ok(());
             }
-            *id += 1;
-            if let Err(error) = conn.send(*id, &method, &params).await {
-                let _ = reply.send(Err(error));
-                return Err(disconnected("write failed"));
+            let targeted_cancel =
+                method == methods::TURN_CANCEL && params.get("expected_turn_id").is_some_and(|v| !v.is_null());
+            let supports_target = hello.protocol.minor >= 3
+                && hello
+                    .capabilities
+                    .iter()
+                    .any(|capability| capability == "targeted_cancel");
+            if targeted_cancel && !supports_target {
+                let _ = reply.send(Err(Error::Protocol(
+                    ProtocolError::new(regia_protocol::ErrorKind::Unsupported)
+                        .param("reason", "targeted_cancel_requires_daemon_upgrade"),
+                )));
+                return Ok(());
             }
-            pending.insert(*id, Pending::Request(reply));
+            *id += 1;
+            let write_deadline = pending
+                .values()
+                .filter_map(|p| match p {
+                    Pending::Request { deadline, .. } => Some(*deadline),
+                    _ => None,
+                })
+                .min()
+                .map_or(deadline, |other| deadline.min(other));
+            match tokio::time::timeout_at(write_deadline, conn.send(*id, &method, &params)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    let _ = reply.send(Err(error));
+                    return Err(disconnected("write failed"));
+                }
+                Err(_) => {
+                    let _ = reply.send(Err(disconnected("request timeout")));
+                    return Err(disconnected("write timeout"));
+                }
+            }
+            pending.insert(
+                *id,
+                Pending::Request {
+                    reply,
+                    deadline,
+                    generation: connection_generation,
+                },
+            );
         }
         Action::Subscribe { queue, cursor, reply } => {
             if reply.is_closed() {
@@ -707,13 +828,25 @@ async fn handle(
                 received_seq: position,
                 confirmed_generation: None,
             });
-            if let Err(error) = conn
-                .send(
+            let control_deadline = pending
+                .values()
+                .filter_map(|p| match p {
+                    Pending::Request { deadline, .. } => Some(*deadline),
+                    _ => None,
+                })
+                .min()
+                .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(10));
+            if let Err(error) = tokio::time::timeout_at(
+                control_deadline,
+                conn.send(
                     *id,
                     methods::EVENTS_SUBSCRIBE,
                     &serde_json::json!({"after_host_seq": position}),
-                )
-                .await
+                ),
+            )
+            .await
+            .map_err(|_| disconnected("control write timeout"))
+            .and_then(|result| result)
             {
                 let _ = reply.send(Err(error));
                 return Err(disconnected("subscribe write failed"));
@@ -727,7 +860,15 @@ async fn handle(
             if subscription.as_ref().is_some_and(|s| Arc::ptr_eq(&s.queue, &queue)) {
                 let active = subscription.take().unwrap();
                 *id += 1;
-                conn.send(*id, methods::EVENTS_UNSUBSCRIBE, &serde_json::json!({"subscription_id": active.generation.max(active.previous_generation.saturating_add(1))})).await?;
+                let control_deadline = pending
+                    .values()
+                    .filter_map(|p| match p {
+                        Pending::Request { deadline, .. } => Some(*deadline),
+                        _ => None,
+                    })
+                    .min()
+                    .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(10));
+                tokio::time::timeout_at(control_deadline, conn.send(*id, methods::EVENTS_UNSUBSCRIBE, &serde_json::json!({"subscription_id": active.generation.max(active.previous_generation.saturating_add(1))}))).await.map_err(|_| disconnected("control write timeout"))??;
             }
         }
     }

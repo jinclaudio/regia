@@ -29,6 +29,65 @@ async fn command_id_replays_known_failures_after_environment_changes() {
 }
 
 #[tokio::test]
+async fn cancel_wrong_turn_is_replayed_without_cancelling_active_turn() {
+    use regia_protocol::methods::TurnCancelParams;
+    use regia_protocol::{ErrorKind, ProtocolError};
+    let dir = tempfile::tempdir().unwrap();
+    let config = FakeConfig {
+        plans: vec![
+            FakePlan::text("finished"),
+            FakePlan::permission("shell", serde_json::json!({})),
+        ],
+        ..Default::default()
+    };
+    let core = Core::open(dir.path().join("db"), vec![Arc::new(FakeAdapter::with_config(config))])
+        .await
+        .unwrap();
+    let mut events = core.subscribe();
+    let thread = core.create_thread("fake", dir.path().to_owned(), None).await.unwrap();
+    let old = core.send(thread.thread_id, "first".into()).await.unwrap();
+    loop {
+        let event = events.recv().await.unwrap();
+        if event.turn_id == Some(old) && matches!(event.event.payload, EventPayload::TurnEnd { .. }) {
+            break;
+        }
+    }
+    let active = core.send(thread.thread_id, "second".into()).await.unwrap();
+    loop {
+        if matches!(
+            events.recv().await.unwrap().event.payload,
+            EventPayload::PermissionRequest { .. }
+        ) {
+            break;
+        }
+    }
+    let params = TurnCancelParams {
+        command_id: CommandId::new(),
+        thread_id: thread.thread_id,
+        expected_turn_id: Some(old),
+    };
+    let first = core.cancel_command(params.clone()).await.unwrap_err();
+    let first: ProtocolError = first
+        .downcast_ref::<regia_providers::ProviderError>()
+        .unwrap()
+        .clone()
+        .into();
+    assert_eq!(first.kind, ErrorKind::TurnNotRunning);
+    let second = core.cancel_command(params).await.unwrap_err();
+    assert_eq!(second.downcast_ref::<ProtocolError>().unwrap(), &first);
+    let result = core
+        .cancel_command(TurnCancelParams {
+            command_id: CommandId::new(),
+            thread_id: thread.thread_id,
+            expected_turn_id: Some(active),
+        })
+        .await
+        .unwrap();
+    assert!(result.cancelled);
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn unavailable_provider_error_replays_after_restart() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("db");
@@ -409,5 +468,75 @@ async fn known_pre_execution_failure_replays_original_error() {
     assert!(core.create_command(params.clone()).await.is_err());
     params.cwd = dir.path().to_string_lossy().into();
     assert!(core.create_command(params).await.is_err());
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn restart_before_create_commit_replays_failure_without_thread() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let id = CommandId::new();
+    let params = ThreadCreateParams {
+        command_id: id,
+        provider: "fake".into(),
+        cwd: dir.path().display().to_string(),
+        title: None,
+    };
+    {
+        let mut store = regia_storage::Store::open(&path).unwrap();
+        store
+            .reserve_create(&id.to_string(), regia_protocol::ThreadId::new(), 0)
+            .unwrap();
+    }
+    let core = Core::open(path.clone(), vec![Arc::new(FakeAdapter::new())])
+        .await
+        .unwrap();
+    let first = core.create_command(params.clone()).await.unwrap_err();
+    let second = core.create_command(params).await.unwrap_err();
+    assert_eq!(
+        first.downcast_ref::<regia_protocol::ProtocolError>(),
+        second.downcast_ref::<regia_protocol::ProtocolError>()
+    );
+    assert!(regia_storage::Store::open(&path).unwrap().threads().unwrap().is_empty());
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn restart_after_create_commit_replays_same_thread() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let id = CommandId::new();
+    let thread_id = regia_protocol::ThreadId::new();
+    let params = ThreadCreateParams {
+        command_id: id,
+        provider: "fake".into(),
+        cwd: dir.path().display().to_string(),
+        title: None,
+    };
+    {
+        let mut store = regia_storage::Store::open(&path).unwrap();
+        store.reserve_create(&id.to_string(), thread_id, 0).unwrap();
+        let info = regia_protocol::methods::ThreadInfo {
+            thread_id,
+            provider: "fake".into(),
+            cwd: params.cwd.clone(),
+            title: None,
+            status: regia_protocol::methods::ThreadStatus::Idle,
+            active_turn: None,
+            created_ms: 0,
+            last_activity_ms: 0,
+            last_thread_seq: 0,
+        };
+        store.create_thread_and_complete(&id.to_string(), &info).unwrap();
+    }
+    let core = Core::open(path.clone(), vec![Arc::new(FakeAdapter::new())])
+        .await
+        .unwrap();
+    assert_eq!(
+        core.create_command(params.clone()).await.unwrap().thread.thread_id,
+        thread_id
+    );
+    assert_eq!(core.create_command(params).await.unwrap().thread.thread_id, thread_id);
+    assert_eq!(regia_storage::Store::open(&path).unwrap().threads().unwrap().len(), 1);
     core.shutdown().await.unwrap();
 }

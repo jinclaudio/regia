@@ -28,6 +28,22 @@ fn permission() -> PermissionRequestId {
 
 const TS: i64 = 1_767_000_000_000;
 
+#[test]
+fn cancel_target_round_trips_and_legacy_request_omits_it() {
+    let targeted = TurnCancelParams {
+        command_id: command(),
+        thread_id: thread(),
+        expected_turn_id: Some(turn()),
+    };
+    let value = serde_json::to_value(&targeted).unwrap();
+    assert_eq!(value["expected_turn_id"], turn().to_string());
+    assert_eq!(serde_json::from_value::<TurnCancelParams>(value).unwrap(), targeted);
+    let legacy = json!({"command_id": command(), "thread_id": thread()});
+    let decoded: TurnCancelParams = serde_json::from_value(legacy.clone()).unwrap();
+    assert_eq!(decoded.expected_turn_id, None);
+    assert_eq!(serde_json::to_value(decoded).unwrap(), legacy);
+}
+
 fn payload_snapshots() {
     let cases: Vec<(&str, EventPayload)> = vec![
         ("user_message", EventPayload::UserMessage { text: "hello".into() }),
@@ -111,7 +127,7 @@ fn payload_snapshots() {
             "native_event",
             EventPayload::NativeEvent {
                 provider: "claude-code".into(),
-                raw: json!({"type": "system", "subtype": "init"}),
+                raw: json!({"subtype": "init", "type": "system"}),
             },
         ),
         (
@@ -133,7 +149,13 @@ fn payload_snapshots() {
     ];
 
     for (name, payload) in cases {
-        assert_json_snapshot!(format!("payload__{name}"), payload);
+        if name == "unknown" {
+            let mut value = serde_json::to_value(&payload).unwrap();
+            value.sort_all_objects();
+            assert_json_snapshot!(format!("payload__{name}"), value);
+        } else {
+            assert_json_snapshot!(format!("payload__{name}"), payload);
+        }
         // 往返：快照里的 JSON 必须能读回同一个值。
         let value = serde_json::to_value(&payload).unwrap();
         let back: EventPayload = serde_json::from_value(value).unwrap();
@@ -221,7 +243,16 @@ fn method_param_snapshots() {
         "params__turn_cancel",
         TurnCancelParams {
             command_id: command(),
-            thread_id: thread()
+            thread_id: thread(),
+            expected_turn_id: None,
+        }
+    );
+    assert_json_snapshot!(
+        "params__turn_cancel_targeted",
+        TurnCancelParams {
+            command_id: command(),
+            thread_id: thread(),
+            expected_turn_id: Some(turn()),
         }
     );
     assert_json_snapshot!(

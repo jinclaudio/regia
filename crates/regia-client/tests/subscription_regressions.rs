@@ -33,6 +33,109 @@ fn status(req: &Value, high: u64) -> Value {
     json!({"jsonrpc":"2.0","id":req["id"],"result":{"host_id":"00000000-0000-0000-0000-000000000001","daemon_version":"test","pid":1,"started_ms":0,"last_host_seq":high,"running_threads":0}})
 }
 #[tokio::test]
+async fn health_waits_for_subscription_acknowledgement() {
+    use regia_client::ConnectionHealth;
+    let dir = tempfile::Builder::new().prefix("rg").tempdir_in("/tmp").unwrap();
+    let path = dir.path().join("s");
+    let listener = UnixListener::bind(&path).unwrap();
+    let (release, wait) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (mut lines, mut writer) = handshake(&listener).await;
+        let request = read(&mut lines).await;
+        wait.await.unwrap();
+        send(&mut writer, ack(&request, 0, 1)).await;
+        let _ = lines.next_line().await;
+    });
+    let client = Client::new(Transport::Unix(path));
+    let mut health = client.health();
+    let stream = client.subscribe(Some(0)).await.unwrap();
+    assert!(!matches!(*health.borrow(), ConnectionHealth::Subscribed(_)));
+    release.send(()).unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        health.wait_for(|h| matches!(h, ConnectionHealth::Subscribed(_))),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    drop(stream);
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn health_generation_changes_after_fast_reconnect() {
+    use regia_client::ConnectionHealth;
+    let dir = tempfile::Builder::new().prefix("rg").tempdir_in("/tmp").unwrap();
+    let path = dir.path().join("s");
+    let listener = UnixListener::bind(&path).unwrap();
+    let (release, wait) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (mut first, mut writer) = handshake(&listener).await;
+        let request = read(&mut first).await;
+        send(&mut writer, ack(&request, 0, 1)).await;
+        wait.await.unwrap();
+        drop(first);
+        drop(writer);
+        let (mut second, mut writer) = handshake(&listener).await;
+        let request = read(&mut second).await;
+        send(&mut writer, ack(&request, 0, 1)).await;
+        let _ = second.next_line().await;
+    });
+    let client = Client::new(Transport::Unix(path));
+    let mut health = client.health();
+    let stream = client.subscribe(Some(0)).await.unwrap();
+    let first = *tokio::time::timeout(
+        Duration::from_secs(2),
+        health.wait_for(|h| matches!(h, ConnectionHealth::Subscribed(_))),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    release.send(()).unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        health.wait_for(|h| matches!(h, ConnectionHealth::Subscribed(_)) && *h != first),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    drop(stream);
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn unresponsive_rpc_times_out_and_next_request_reconnects() {
+    let dir = tempfile::Builder::new().prefix("rg").tempdir_in("/tmp").unwrap();
+    let path = dir.path().join("s");
+    let listener = UnixListener::bind(&path).unwrap();
+    let (written, written_wait) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (mut first, _writer) = handshake(&listener).await;
+        let request = read(&mut first).await;
+        assert_eq!(request["method"], "daemon.status");
+        written.send(()).unwrap();
+        assert!(first.next_line().await.unwrap().is_none());
+        let (mut second, mut writer) = handshake(&listener).await;
+        let request = read(&mut second).await;
+        send(&mut writer, status(&request, 8)).await;
+    });
+    let client = Client::new(Transport::Unix(path));
+    let first_client = client.clone();
+    let first = tokio::spawn(async move {
+        first_client
+            .request::<_, regia_protocol::methods::DaemonStatus>("daemon.status", &json!({}))
+            .await
+    });
+    written_wait.await.unwrap();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(10)).await;
+    assert!(matches!(first.await.unwrap(), Err(Error::Disconnected(_))));
+    let result: regia_protocol::methods::DaemonStatus = client.request("daemon.status", &json!({})).await.unwrap();
+    assert_eq!(result.last_host_seq, 8);
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn lost_first_confirmation_reconnects_from_known_baseline() {
     let dir = tempfile::Builder::new().prefix("rg").tempdir_in("/tmp").unwrap();
     let path = dir.path().join("s");
@@ -512,5 +615,131 @@ async fn old_replay_complete_cannot_cancel_new_ack_timeout() {
     drop(first);
     let _second = client.subscribe(Some(1)).await.unwrap();
     received.await.unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn old_daemon_never_receives_targeted_cancel() {
+    let dir = tempfile::Builder::new().prefix("rg").tempdir_in("/tmp").unwrap();
+    let path = dir.path().join("s");
+    let listener = UnixListener::bind(&path).unwrap();
+    let server = tokio::spawn(async move {
+        let (mut lines, mut writer) = handshake(&listener).await;
+        let request = read(&mut lines).await;
+        assert_eq!(request["method"], "daemon.status");
+        send(&mut writer, status(&request, 8)).await;
+    });
+    let client = Client::new(Transport::Unix(path));
+    let result: Result<Value, Error> = client
+        .request(
+            "turn.cancel",
+            &json!({
+                "command_id":"00000000-0000-0000-0000-000000000003",
+                "thread_id":"00000000-0000-0000-0000-000000000002",
+                "expected_turn_id":"00000000-0000-0000-0000-000000000004"
+            }),
+        )
+        .await;
+    assert!(matches!(result, Err(Error::Protocol(error)) if error.kind == regia_protocol::ErrorKind::Unsupported));
+    let result: regia_protocol::methods::DaemonStatus = client.request("daemon.status", &json!({})).await.unwrap();
+    assert_eq!(result.last_host_seq, 8);
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn disconnected_request_deadline_does_not_close_recovered_subscription_and_rpc() {
+    let dir = tempfile::Builder::new().prefix("rg").tempdir_in("/tmp").unwrap();
+    let path = dir.path().join("s");
+    let listener = UnixListener::bind(&path).unwrap();
+    let (first_seen, first_wait) = tokio::sync::oneshot::channel();
+    let (drop_first, drop_wait) = tokio::sync::oneshot::channel();
+    let (second_seen, second_wait) = tokio::sync::oneshot::channel();
+    let (answer, answer_wait) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (mut first, mut writer) = handshake(&listener).await;
+        let sub = read(&mut first).await;
+        send(&mut writer, ack(&sub, 0, 1)).await;
+        let first_rpc = read(&mut first).await;
+        assert_eq!(first_rpc["method"], "daemon.status");
+        first_seen.send(()).unwrap();
+        drop_wait.await.unwrap();
+        drop(first);
+        drop(writer);
+        let (mut next, mut writer) = handshake(&listener).await;
+        let sub = read(&mut next).await;
+        send(&mut writer, ack(&sub, 0, 1)).await;
+        let rpc = read(&mut next).await;
+        assert_eq!(rpc["method"], "daemon.status");
+        second_seen.send(()).unwrap();
+        answer_wait.await.unwrap();
+        send(&mut writer, status(&rpc, 42)).await;
+    });
+    let client = Client::new(Transport::Unix(path));
+    let _stream = client.subscribe(Some(0)).await.unwrap();
+    let first_client = client.clone();
+    let first = tokio::spawn(async move {
+        first_client
+            .request::<_, regia_protocol::methods::DaemonStatus>("daemon.status", &json!({}))
+            .await
+    });
+    first_wait.await.unwrap();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(1)).await;
+    drop_first.send(()).unwrap();
+    assert!(matches!(first.await.unwrap(), Err(Error::Disconnected(_))));
+    let mut health = client.health();
+    health
+        .wait_for(|h| matches!(h, regia_client::ConnectionHealth::Subscribed(2)))
+        .await
+        .unwrap();
+    let second_client = client.clone();
+    let second = tokio::spawn(async move {
+        second_client
+            .request::<_, regia_protocol::methods::DaemonStatus>("daemon.status", &json!({}))
+            .await
+    });
+    second_wait.await.unwrap();
+    tokio::time::advance(Duration::from_millis(9500)).await;
+    answer.send(()).unwrap();
+    assert_eq!(second.await.unwrap().unwrap().last_host_seq, 42);
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn queued_request_expires_without_writing_after_held_handshake() {
+    let dir = tempfile::Builder::new().prefix("rg").tempdir_in("/tmp").unwrap();
+    let path = dir.path().join("s");
+    let listener = UnixListener::bind(&path).unwrap();
+    let (hello_seen, hello_wait) = tokio::sync::oneshot::channel();
+    let (release, release_wait) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let (reader, mut writer) = socket.into_split();
+        let mut lines = BufReader::new(reader).lines();
+        let hello = read(&mut lines).await;
+        hello_seen.send(()).unwrap();
+        release_wait.await.unwrap();
+        send(&mut writer, json!({"jsonrpc":"2.0","id":hello["id"],"result":{"protocol":{"major":0,"minor":3},"daemon_version":"test","host_id":"00000000-0000-0000-0000-000000000001","capabilities":[]}})).await;
+        let request = read(&mut lines).await;
+        assert_eq!(request["method"], "daemon.status");
+        send(&mut writer, status(&request, 77)).await;
+    });
+    let client = Client::new(Transport::Unix(path)).with_handshake_timeout(Duration::from_secs(60));
+    let expired_client = client.clone();
+    let expired = tokio::spawn(async move {
+        expired_client
+            .request::<_, Value>(
+                "thread.create",
+                &json!({"command_id":"00000000-0000-0000-0000-000000000003"}),
+            )
+            .await
+    });
+    hello_wait.await.unwrap();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(10)).await;
+    assert!(matches!(expired.await.unwrap(), Err(Error::Disconnected(_))));
+    release.send(()).unwrap();
+    let result: regia_protocol::methods::DaemonStatus = client.request("daemon.status", &json!({})).await.unwrap();
+    assert_eq!(result.last_host_seq, 77);
     server.await.unwrap();
 }

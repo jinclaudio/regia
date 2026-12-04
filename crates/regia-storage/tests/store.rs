@@ -67,7 +67,7 @@ fn read_all_bytes(path: &Path) -> Vec<u8> {
 fn fresh_database_initializes_schema_v1() {
     let mut store = Store::open_in_memory().expect("open");
     assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 1);
+    assert_eq!(SCHEMA_VERSION, 2);
 
     // 每张表都可读写，说明 DDL 完整执行。
     let thread_id = new_thread(&mut store, "fake");
@@ -84,7 +84,7 @@ fn reopening_database_is_idempotent() {
 
     let thread_id = {
         let mut store = Store::open(&path).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 1);
+        assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
         let id = new_thread(&mut store, "fake");
         store.append(vec![delta(id, "one")]).unwrap();
         id
@@ -92,7 +92,7 @@ fn reopening_database_is_idempotent() {
 
     for attempt in 0..3 {
         let mut store = Store::open(&path).unwrap_or_else(|e| panic!("reopen #{attempt} failed: {e}"));
-        assert_eq!(store.schema_version().unwrap(), 1);
+        assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
         let expected = attempt as u64 + 1;
         assert_eq!(store.last_host_seq().unwrap(), expected);
         assert_eq!(
@@ -1633,4 +1633,46 @@ fn overflow_error_and_failed_turn_end_commit_atomically() {
         }
     ));
     assert_eq!(store.turn(turn).unwrap().unwrap().state, TurnState::Failed);
+}
+
+#[test]
+fn interrupted_create_before_thread_is_fixed_as_failure() {
+    let mut store = Store::open_in_memory().unwrap();
+    let id = CommandId::new().to_string();
+    let thread_id = ThreadId::new();
+    store.reserve_create(&id, thread_id, NOW).unwrap();
+    store.recover_pending_creates().unwrap();
+    let value = store.command_result(&id).unwrap().unwrap();
+    assert_eq!(
+        value["__regia_command_error"]["params"]["reason"],
+        "create_interrupted_before_commit"
+    );
+    assert!(store.thread(thread_id).unwrap().is_none());
+}
+
+#[test]
+fn committed_create_result_and_thread_survive_recovery_together() {
+    let mut store = Store::open_in_memory().unwrap();
+    let id = CommandId::new().to_string();
+    let thread_id = ThreadId::new();
+    store.reserve_create(&id, thread_id, NOW).unwrap();
+    let result = store
+        .create_thread_and_complete(&id, &thread_info(thread_id, "fake"))
+        .unwrap();
+    store.recover_pending_creates().unwrap();
+    assert_eq!(store.command_result(&id).unwrap(), Some(result));
+    assert_eq!(store.threads().unwrap().len(), 1);
+}
+
+#[test]
+fn recovery_reconstructs_result_for_linked_existing_thread() {
+    let mut store = Store::open_in_memory().unwrap();
+    let id = CommandId::new().to_string();
+    let thread_id = ThreadId::new();
+    store.reserve_create(&id, thread_id, NOW).unwrap();
+    store.create_thread(&thread_info(thread_id, "fake")).unwrap();
+    store.recover_pending_creates().unwrap();
+    let result: regia_protocol::methods::ThreadCreateResult =
+        serde_json::from_value(store.command_result(&id).unwrap().unwrap()).unwrap();
+    assert_eq!(result.thread.thread_id, thread_id);
 }

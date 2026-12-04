@@ -89,9 +89,9 @@ impl Response {
     }
 
     pub fn err(id: RequestId, error: ProtocolError) -> Self {
-        let message = serde_json::to_value(error.kind)
+        let message = serde_json::to_value(&error)
             .ok()
-            .and_then(|v| v.as_str().map(str::to_owned))
+            .and_then(|v| v.get("kind").and_then(Value::as_str).map(str::to_owned))
             .unwrap_or_else(|| "unknown".into());
         Self {
             jsonrpc: JSONRPC.into(),
@@ -114,4 +114,20 @@ pub fn parse_line(line: &str) -> serde_json::Result<Message> {
 /// 序列化为一行（不含换行符）。
 pub fn to_line(msg: &impl Serialize) -> serde_json::Result<String> {
     serde_json::to_string(msg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn response_error_preserves_unknown_kind_in_message_and_data() {
+        let error: ProtocolError = serde_json::from_value(json!({"kind": "future_error"})).unwrap();
+        let response = Response::err(RequestId::Num(7), error);
+        let value = serde_json::to_value(&response).unwrap();
+        assert_eq!(value["error"]["message"], "future_error");
+        assert_eq!(value["error"]["data"]["kind"], "future_error");
+        assert_eq!(serde_json::from_value::<Response>(value).unwrap(), response);
+    }
 }

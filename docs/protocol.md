@@ -5,7 +5,7 @@
 
 - 传输：Unix socket 或 stdio，每条消息一行 UTF-8 JSON（消息内不得含裸换行）。
 - 编码：JSON-RPC 2.0。请求可并发；daemon 主动推送的事件使用无 `id` 的通知。
-- 本版本：`0.2`。
+- 本版本：`0.3`。
 
 ## 版本规则
 
@@ -17,14 +17,14 @@
 - 旧客户端遇到不认识的 `event.type` 时必须保留该事件（原始类型与 JSON 原样保留），
   照常推进 `host_seq`，不得因未知类型断开或丢弃整条消息。
 - 客户端必须在连接建立后首先发送 `hello`。在 `hello` 之前调用其他方法返回 `handshake_required`。
-- 0.2 客户端依赖订阅代际，要求 daemon 的 minor 至少为 2；旧版本返回结构化版本不兼容错误。
+- 0.2 及以上客户端依赖订阅代际，要求 daemon 的 minor 至少为 2；旧版本返回结构化版本不兼容错误。
 
 ```json
-{"jsonrpc":"2.0","id":1,"method":"hello","params":{"protocol":{"major":0,"minor":2},"client_name":"regia-cli","client_version":"0.0.1"}}
+{"jsonrpc":"2.0","id":1,"method":"hello","params":{"protocol":{"major":0,"minor":3},"client_name":"regia-cli","client_version":"0.0.1"}}
 ```
 
 ```json
-{"jsonrpc":"2.0","id":1,"result":{"protocol":{"major":0,"minor":2},"daemon_version":"0.0.1","host_id":"01930000-0000-7000-8000-000000000005","capabilities":["thread.send","events.page"]}}
+{"jsonrpc":"2.0","id":1,"result":{"protocol":{"major":0,"minor":3},"daemon_version":"0.0.1","host_id":"01930000-0000-7000-8000-000000000005","capabilities":["targeted_cancel"]}}
 ```
 
 ## 请求与响应
@@ -52,6 +52,7 @@
 `error.message` 固定为该错误的错误码字符串（与 `error.data.kind` 相同），仅为兼容 JSON-RPC；
 客户端必须依据 `error.data.kind` 判断语义，并可以用 `error.data.params` 做本地化插值。
 `error.data.detail` 是可选英文诊断信息，客户端不得依赖。
+客户端解析未知错误 `kind` 时保留原始字符串供展示和诊断，线上的错误对象字段保持不变。
 
 ## 错误码
 
@@ -152,6 +153,8 @@
 ```
 
 ### turn.cancel
+
+可选参数 `expected_turn_id` 指定要取消的回合。支持该字段的 daemon 在 hello 返回协议 minor 至少为 3 并声明 `targeted_cancel` 能力。客户端必须先检查能力，不得向旧 daemon 发送目标取消，因为旧 daemon 会忽略该字段。daemon 在登记取消时校验该回合，已结束或不匹配返回 `turn_not_running`，不会取消其他回合。已完成的结果及登记前明确拒绝会按 `command_id` 保存；登记后连接或 provider 中断时结果可能未知，同 ID 重试可能返回 `command_outcome_unknown`，应刷新状态核对。旧客户端省略该字段时保持原有语义。
 
 ```json
 {"jsonrpc":"2.0","id":6,"method":"turn.cancel","params":{"command_id":"01930000-0000-7000-8000-000000000022","thread_id":"01930000-0000-7000-8000-000000000001"}}

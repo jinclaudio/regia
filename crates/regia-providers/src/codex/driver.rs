@@ -875,7 +875,20 @@ impl SessionDriver for CodexSession {
 
     async fn cancel(&self, turn_id: Option<TurnId>) -> Result<(), ProviderError> {
         // 取消事务属于 Pump：调用方 drop 这个 future 不会撤销中断，也不会让并发取消分裂。
-        self.ask(|reply| Cmd::Cancel { target: turn_id, reply }).await
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(Cmd::Cancel {
+                target: turn_id,
+                reply: tx,
+            })
+            .map_err(|_| ProviderError::CancelNotRegistered {
+                detail: "codex session task has stopped".to_owned(),
+            })?;
+        rx.await.unwrap_or_else(|_| {
+            Err(ProviderError::Unavailable {
+                detail: "codex session task stopped before answering".to_owned(),
+            })
+        })
     }
 
     async fn steer(&self, expected_turn: TurnId, input: TurnInput) -> Result<(), ProviderError> {
@@ -1294,7 +1307,7 @@ impl Pump {
     /// 取消：目标校验 + 加入/建立唯一的中断事务。
     fn cancel(&mut self, target: Option<TurnId>, reply: oneshot::Sender<Result<(), ProviderError>>) {
         if self.stopped() {
-            let _ = reply.send(Err(ProviderError::Unavailable {
+            let _ = reply.send(Err(ProviderError::CancelNotRegistered {
                 detail: "codex app-server stopped".to_owned(),
             }));
             return;

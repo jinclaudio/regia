@@ -387,6 +387,18 @@ mod regressions {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancellation_rejected_when_command_queue_is_closed() {
+        let (_temp, case) = with_cwd("cancel-after-close", json!({"turns": []}));
+        let adapter = case.adapter();
+        let session = start(&adapter, &case.cwd()).await;
+        session.close().await.unwrap();
+        assert!(matches!(
+            session.cancel_turn(TurnId::new()).await,
+            Err(ProviderError::CancelNotRegistered { .. })
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn oversized_native_frame_before_start_response_reports_overflow() {
         let (_temp, case) = with_cwd(
             "native-frame-overflow",

@@ -9,7 +9,10 @@
 use crate::error::{Result, StorageError};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
-const MIGRATIONS: &[&str] = &[include_str!("../migrations/0001_init.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("../migrations/0001_init.sql"),
+    include_str!("../migrations/0002_create_reservations.sql"),
+];
 
 /// 本构建支持的 schema 版本。
 pub const SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;

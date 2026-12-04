@@ -96,6 +96,9 @@ pub struct ThreadSendResult {
 pub struct TurnCancelParams {
     pub command_id: CommandId,
     pub thread_id: ThreadId,
+    /// 如果指定，只取消此回合，旧客户端可省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_turn_id: Option<TurnId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

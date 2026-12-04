@@ -3,9 +3,9 @@
 ## 1. 基座与 GPUI 风险验证
 
 - [x] 1.1 建立 Cargo workspace（edition 2024）与 D1 中的 8 个 crate 骨架、rustfmt/clippy 配置；验证 `cargo build --workspace` 与 `cargo clippy --workspace -- -D warnings` 通过
-- [ ] 1.2 建立 CI（GitHub Actions：fmt、clippy、test，Linux）；验证本地 `act` 或推送后流水线通过
+- [x] 1.2 建立 CI（GitHub Actions：fmt、clippy、test，Linux）；验证本地 `act` 或推送后流水线通过
 - [ ] 1.3 GPUI spike（先读 `.agents/skills/gpui-kit` Coding Guides 与 `.refs/gpui-kit/examples`）：`regia-desktop` 打开窗口，依赖 `gpui-kit` 0.12，使用其 Input 与虚拟列表（流式追加 2,000 行不卡顿）；验证 X11 与 Wayland 下 fcitx5 拼音输入、预编辑与候选框位置，结果记录到 design.md D8
-- [ ] 1.4 i18n spike：Fluent 加载 en / zh-CN，运行时切换一个窗口标题与按钮；验证切换无需重启
+- [x] 1.4 i18n spike：Fluent 加载 en / zh-CN，运行时切换一个窗口标题与按钮；验证切换无需重启
 
 ## 2. 协议
 
@@ -48,10 +48,10 @@
 
 ## 8. 桌面客户端
 
-- [ ] 8.1 主窗口布局：Thread 列表、聊天区、Composer、状态栏；连接/自动拉起 daemon、离线与重连状态；验证手动用例与 daemon 重启后界面恢复
-- [ ] 8.2 流式渲染：Markdown、代码块、可折叠工具调用、长会话虚拟列表；验证 2,000 行输出时滚动流畅，并测量事件到可见 p95 ≤100ms
-- [ ] 8.3 权限请求卡片与多客户端同步、停止按钮与快捷键；验证在 CLI 回应时桌面卡片同步
-- [ ] 8.4 全部文案接入 Fluent、设置页语言切换、错误码本地化、伪本地化检查；验证 zh-CN/en 切换覆盖全部界面、无硬编码文案（脚本扫描）
+- [ ] 8.1 主窗口布局与连接：已接入真实 daemon、自动拉起、重连和命令重试；隔离环境自动拉起原有证据来自人工实施报告，`autostarted_daemon_survives_desktop_process_exit` 补充验证自动启动和桌面进程退出后 daemon 常驻；仍需完整验证故障边界。
+- [ ] 8.2 流式渲染：已按 D8 的虚拟块口径实现同帧确认及不可见计数，并覆盖单次 2,000 行代码围栏和滚离尾部场景。release 真实窗口无并行 rustc 测得：单条长围栏 3 个确认、0 个不可见，p95/p99 36.08ms；逐行流 2,002 个确认、0 个不可见，p95 59.70ms、p99 63.02ms。长历史滚动仍需验收。
+- [ ] 8.3 权限请求与停止：真实 daemon 的权限决议、CLI 跨端事件、取消及权限等待期间崩溃恢复已有 headless 集成测试；工具调用已通过服务代码及 fake provider 验证，尚未通过真实进程入口验证。
+- [ ] 8.4 本地化：截断和未知错误保留原始信息并已测试，真实 Claude Code 对话已显示；平台输入法仍需验收。
 
 ## 9. S0 验收
 

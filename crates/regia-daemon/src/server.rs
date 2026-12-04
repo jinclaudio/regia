@@ -80,7 +80,7 @@ pub async fn connection_tracked(
                         break;
                     }
                     handshake = true;
-                    let result = HelloResult { protocol: ProtocolVersion::CURRENT, daemon_version: env!("CARGO_PKG_VERSION").into(), host_id: core.host_id(), capabilities: vec![] };
+                    let result = HelloResult { protocol: ProtocolVersion::CURRENT, daemon_version: env!("CARGO_PKG_VERSION").into(), host_id: core.host_id(), capabilities: vec!["targeted_cancel".into()] };
                     write_line(&mut writer, &Response::ok(request.id, result)?).await?;
                     continue;
                 }

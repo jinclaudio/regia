@@ -621,7 +621,7 @@ fn enqueue(writer: &mpsc::UnboundedSender<WriterItem>, outputs: Vec<Output>) {
     for output in outputs {
         match output {
             Output::Event(event) => {
-                let _ = writer.send(WriterItem::Event(event));
+                let _ = writer.send(WriterItem::Event(*event));
             }
             Output::Write(frame) => {
                 // 翻译层目前不会在帧处理中产生控制帧；若将来产生，按普通写入处理。
@@ -745,7 +745,9 @@ impl SessionDriver for ClaudeSession {
         let (target, ack) = {
             let mut state = self.shared.lock().expect("claude state poisoned");
             if state.stopped {
-                return Err(ProviderError::unavailable("claude process is no longer running"));
+                return Err(ProviderError::CancelNotRegistered {
+                    detail: "claude process is no longer running".into(),
+                });
             }
             let start = state.translator.begin_cancel(turn_id)?;
             let target = start.turn_id;
@@ -834,7 +836,7 @@ impl SessionDriver for ClaudeSession {
             for output in state.translator.respond(request_id, decision)? {
                 match output {
                     Output::Write(item) => frame = Some(item),
-                    Output::Event(event) => events.push(event),
+                    Output::Event(event) => events.push(*event),
                 }
             }
             let frame = frame.ok_or_else(|| ProviderError::internal("permission frame lost"))?;
