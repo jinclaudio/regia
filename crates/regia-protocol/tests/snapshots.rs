@@ -155,8 +155,15 @@ fn envelope_snapshot() {
     let with_native = Event {
         payload: EventPayload::TextDelta { text: "x".into() },
         native_ref: Some(3),
+        truncated: None,
+        original_bytes: None,
+        native_type: None,
     };
     assert_json_snapshot!("event_with_native_ref", with_native);
+    let mut truncated = Event::from(EventPayload::TextDelta { text: "partial".into() });
+    truncated.truncated = Some(true);
+    truncated.original_bytes = Some(4096);
+    assert_json_snapshot!("event_truncated", truncated);
 }
 
 fn method_param_snapshots() {
@@ -220,6 +227,7 @@ fn method_param_snapshots() {
     assert_json_snapshot!(
         "params__permission_respond",
         PermissionRespondParams {
+            thread_id: None,
             command_id: command(),
             request_id: permission(),
             decision: regia_protocol::event::PermissionDecision::Deny,
@@ -234,6 +242,23 @@ fn method_param_snapshots() {
     assert_json_snapshot!(
         "params__events_subscribe_live_only",
         EventsSubscribeParams { after_host_seq: None }
+    );
+    assert_json_snapshot!(
+        "result__events_subscribe_generation",
+        EventsSubscribeResult {
+            after_host_seq: 42,
+            replayed: 1,
+            subscription_id: 7
+        }
+    );
+    assert_json_snapshot!(
+        "params__permission_respond_thread",
+        PermissionRespondParams {
+            command_id: command(),
+            thread_id: Some(thread()),
+            request_id: permission(),
+            decision: regia_protocol::event::PermissionDecision::Deny
+        }
     );
     assert_json_snapshot!(
         "params__events_page",
@@ -283,9 +308,16 @@ fn method_param_snapshots() {
             started_ms: TS,
             last_host_seq: 42,
             running_threads: 1,
+            active_subscriptions: 0,
         }
     );
-    assert_json_snapshot!("notification__lagged", LaggedParams { missed: 128 });
+    assert_json_snapshot!(
+        "notification__lagged",
+        LaggedParams {
+            missed: 128,
+            subscription_id: 7
+        }
+    );
 }
 
 #[test]

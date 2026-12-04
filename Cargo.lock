@@ -396,8 +396,15 @@ version = "0.0.1"
 dependencies = [
  "anyhow",
  "regia-client",
+ "regia-core",
  "regia-protocol",
+ "regia-providers",
+ "regia-storage",
+ "serde",
+ "serde_json",
+ "tempfile",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]
@@ -405,10 +412,16 @@ name = "regia-client"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "regia-core",
  "regia-protocol",
+ "regia-providers",
+ "regia-storage",
+ "serde",
  "serde_json",
+ "tempfile",
+ "thiserror",
  "tokio",
- "tracing",
+ "tokio-util",
 ]
 
 [[package]]
@@ -433,6 +446,7 @@ name = "regia-daemon"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "regia-client",
  "regia-core",
  "regia-protocol",
  "regia-providers",

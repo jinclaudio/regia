@@ -26,6 +26,10 @@ Provider id（与 `provider.list`、统一事件的 `provider` 字段一致）�
 `steering` 与 `mcp_injection`）；可用 `FakeAdapter::with_capabilities(...)` 按场景收窄，供契约
 测试与 core / daemon / UI 测试复用。
 
+fake 的原生会话状态仅保存在当前进程中；daemon 进程重启后不能恢复旧的 fake 原生会话。
+旧 Thread 与历史仍保留，再次发送会返回 `provider_unavailable`，参数包含
+`reason: native_session_unknown` 和 `native_session_id`。真实 Provider 使用各自的持久化会话。
+
 ### Claude Code（`claude-code`）
 
 长驻子进程，一个会话一个进程，stdin / stdout 均为按行分隔的 `stream-json`：

@@ -73,6 +73,7 @@ fn decode_request_params(method: &str, params: &Value) {
         TURN_CANCEL => _ = decode::<TurnCancelParams>("TurnCancelParams", params),
         PERMISSION_RESPOND => _ = decode::<PermissionRespondParams>("PermissionRespondParams", params),
         EVENTS_SUBSCRIBE => _ = decode::<EventsSubscribeParams>("EventsSubscribeParams", params),
+        EVENTS_UNSUBSCRIBE => _ = decode::<EventsUnsubscribeParams>("EventsUnsubscribeParams", params),
         EVENTS_PAGE => _ = decode::<EventsPageParams>("EventsPageParams", params),
         THREAD_LIST | PROVIDER_LIST | DAEMON_STATUS | DAEMON_SHUTDOWN => {
             panic!("{method} must not carry params in docs");

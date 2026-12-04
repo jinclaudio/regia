@@ -26,12 +26,17 @@ async fn request(writer: &mut tokio::net::unix::OwnedWriteHalf, value: Value) {
 }
 
 async fn recv(reader: &mut tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>) -> Value {
-    let line = tokio::time::timeout(Duration::from_secs(5), reader.next_line())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    serde_json::from_str(&line).unwrap()
+    loop {
+        let line = tokio::time::timeout(Duration::from_secs(5), reader.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let value: Value = serde_json::from_str(&line).unwrap();
+        if value["method"] != "replay_complete" {
+            return value;
+        }
+    }
 }
 
 async fn setup() -> (tempfile::TempDir, Arc<Core>) {
@@ -117,8 +122,8 @@ async fn reconnect_replays_then_receives_live_events() {
         json!({"jsonrpc":"2.0","id":2,"method":"events.subscribe","params":{"after_host_seq":1}}),
     )
     .await;
+    assert_eq!(recv(&mut lines).await["result"]["after_host_seq"], 2);
     assert_eq!(recv(&mut lines).await["params"]["host_seq"], 2);
-    assert_eq!(recv(&mut lines).await["result"]["replayed"], 1);
     core.store().append(vec![make("three")]).await.unwrap();
     assert_eq!(recv(&mut lines).await["params"]["host_seq"], 3);
     drop(write);
@@ -365,12 +370,13 @@ async fn disconnected_client_can_replay_events_produced_while_away() {
     )
     .await;
     let mut seen = Vec::new();
+    assert_eq!(recv(&mut lines).await["id"], 4);
     loop {
         let value = recv(&mut lines).await;
-        if value["id"] == 4 {
+        seen.push(value["params"]["host_seq"].as_u64().unwrap());
+        if seen.last() == Some(&last) {
             break;
         }
-        seen.push(value["params"]["host_seq"].as_u64().unwrap());
     }
     assert_eq!(seen.last(), Some(&last));
     assert!(seen.windows(2).all(|pair| pair[0] < pair[1]));
@@ -459,8 +465,8 @@ async fn blocked_socket_times_out_and_client_can_reconnect() {
         json!({"jsonrpc":"2.0","id":4,"method":"events.subscribe","params":{"after_host_seq":0}}),
     )
     .await;
-    assert_eq!(recv(&mut lines).await["params"]["host_seq"], 1);
     assert_eq!(recv(&mut lines).await["id"], 4);
+    assert_eq!(recv(&mut lines).await["params"]["host_seq"], 1);
     drop(write);
     task.await.unwrap().unwrap();
     core.shutdown().await.unwrap();
@@ -517,6 +523,7 @@ async fn replay_overlaps_live_writes_without_gaps_or_duplicates() {
         json!({"jsonrpc":"2.0","id":2,"method":"events.subscribe","params":{"after_host_seq":0}}),
     )
     .await;
+    assert_eq!(recv(&mut lines).await["id"], 2);
     assert_eq!(recv(&mut lines).await["params"]["host_seq"], 1);
     core.store()
         .append(vec![NewEvent::new(
@@ -577,4 +584,129 @@ async fn read_requests_do_not_wait_for_busy_writer() {
     drop(write);
     task.await.unwrap().unwrap();
     core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn replay_batches_allow_status_during_history() {
+    let (dir, core) = setup().await;
+    let thread = core
+        .create_thread("fake", dir.path().to_path_buf(), None)
+        .await
+        .unwrap();
+    let batch = (0..5000)
+        .map(|_| NewEvent::new(thread.thread_id, None, 1, EventPayload::TextDelta { text: "x".into() }))
+        .collect();
+    core.store().append(batch).await.unwrap();
+    let (client, server) = UnixStream::pair().unwrap();
+    let (tx, _) = watch::channel(false);
+    let task = tokio::spawn(connection(server, core, tx, 0));
+    let (read, mut write) = client.into_split();
+    let mut lines = BufReader::new(read).lines();
+    request(&mut write, json!({"jsonrpc":"2.0","id":1,"method":"hello","params":{"protocol":{"major":0,"minor":1},"client_name":"test","client_version":"1"}})).await;
+    recv(&mut lines).await;
+    request(
+        &mut write,
+        json!({"jsonrpc":"2.0","id":2,"method":"events.subscribe","params":{"after_host_seq":0}}),
+    )
+    .await;
+    assert_eq!(recv(&mut lines).await["id"], 2);
+    let first = recv(&mut lines).await;
+    assert_eq!(first["method"], "event");
+    request(&mut write, json!({"jsonrpc":"2.0","id":3,"method":"daemon.status"})).await;
+    let mut events = 1;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let message = recv(&mut lines).await;
+            if message["id"] == 3 {
+                assert_eq!(message["result"]["last_host_seq"], 5000);
+                break;
+            }
+            assert_ne!(message["id"], 2, "replay completed before status");
+            if message["method"] == "event" {
+                events += 1;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(events < 5000);
+    task.abort();
+}
+
+#[tokio::test]
+async fn permission_respond_rejects_mismatched_thread_before_decision() {
+    use regia_providers::fake::FakePlan;
+    let dir = tempfile::Builder::new().prefix("rg").tempdir_in("/tmp").unwrap();
+    let core = Arc::new(
+        Core::open(
+            dir.path().join("db"),
+            vec![Arc::new(
+                FakeAdapter::new().with_plan(FakePlan::permission("shell", json!({}))),
+            )],
+        )
+        .await
+        .unwrap(),
+    );
+    let mut events = core.subscribe();
+    let thread = core
+        .create_thread("fake", dir.path().to_path_buf(), None)
+        .await
+        .unwrap();
+    let other = core
+        .create_thread("fake", dir.path().to_path_buf(), None)
+        .await
+        .unwrap();
+    core.send(thread.thread_id, "request".into()).await.unwrap();
+    let permission = loop {
+        if let EventPayload::PermissionRequest { request_id, .. } = events.recv().await.unwrap().event.payload {
+            break request_id;
+        }
+    };
+    let (client, server) = UnixStream::pair().unwrap();
+    let (tx, _) = watch::channel(false);
+    let task = tokio::spawn(connection(server, core, tx, 0));
+    let (reader, mut writer) = client.into_split();
+    let mut lines = BufReader::new(reader).lines();
+    request(&mut writer, json!({"jsonrpc":"2.0","id":1,"method":"hello","params":{"protocol":{"major":0,"minor":1},"client_name":"test","client_version":"1"}})).await;
+    recv(&mut lines).await;
+    request(&mut writer, json!({"jsonrpc":"2.0","id":2,"method":"permission.respond","params":{"command_id":regia_protocol::CommandId::new(),"thread_id":other.thread_id,"request_id":permission,"decision":"deny"}})).await;
+    assert_eq!(recv(&mut lines).await["error"]["data"]["kind"], "not_found");
+    request(&mut writer, json!({"jsonrpc":"2.0","id":3,"method":"permission.respond","params":{"command_id":regia_protocol::CommandId::new(),"thread_id":thread.thread_id,"request_id":permission,"decision":"allow"}})).await;
+    assert_eq!(recv(&mut lines).await["result"]["decision"], "allow");
+    drop(writer);
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn half_close_drains_accepted_subscription_replay() {
+    let (dir, core) = setup().await;
+    let thread = core
+        .create_thread("fake", dir.path().to_path_buf(), None)
+        .await
+        .unwrap();
+    core.store()
+        .append(vec![NewEvent::new(
+            thread.thread_id,
+            None,
+            1,
+            EventPayload::TextDelta { text: "x".into() },
+        )])
+        .await
+        .unwrap();
+    let (client, server) = UnixStream::pair().unwrap();
+    let (tx, _) = watch::channel(false);
+    let task = tokio::spawn(connection(server, core, tx, 0));
+    let (reader, mut writer) = client.into_split();
+    let mut lines = BufReader::new(reader).lines();
+    request(&mut writer, json!({"jsonrpc":"2.0","id":1,"method":"hello","params":{"protocol":{"major":0,"minor":1},"client_name":"test","client_version":"1"}})).await;
+    request(
+        &mut writer,
+        json!({"jsonrpc":"2.0","id":2,"method":"events.subscribe","params":{"after_host_seq":0}}),
+    )
+    .await;
+    writer.shutdown().await.unwrap();
+    assert_eq!(recv(&mut lines).await["id"], 1);
+    assert_eq!(recv(&mut lines).await["id"], 2);
+    assert_eq!(recv(&mut lines).await["params"]["host_seq"], 1);
+    task.await.unwrap().unwrap();
 }

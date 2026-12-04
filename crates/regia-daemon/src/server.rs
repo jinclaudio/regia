@@ -19,6 +19,12 @@ fn error(id: regia_protocol::rpc::RequestId, kind: ErrorKind) -> Response {
     Response::err(id, ProtocolError::new(kind))
 }
 
+fn event_notification(event: regia_protocol::EventEnvelope, subscription_id: u64) -> Result<Notification> {
+    let mut params = serde_json::to_value(event)?;
+    params["subscription_id"] = json!(subscription_id);
+    Ok(Notification::new(methods::NOTIFY_EVENT, params)?)
+}
+
 async fn write_line(writer: &mut tokio::net::unix::OwnedWriteHalf, value: &impl serde::Serialize) -> Result<()> {
     let mut line = serde_json::to_vec(value)?;
     line.push(b'\n');
@@ -38,10 +44,12 @@ pub async fn connection_tracked(
     let mut handshake = false;
     let mut subscription: Option<broadcast::Receiver<regia_protocol::EventEnvelope>> = None;
     let mut cursor = 0;
+    let mut subscription_id = 0_u64;
+    let mut replay: Option<(u64, u64, u64)> = None;
     let mut requests = tokio::task::JoinSet::new();
     let mut read_open = true;
     loop {
-        if !read_open && requests.is_empty() {
+        if !read_open && requests.is_empty() && replay.is_none() {
             break;
         }
         tokio::select! {
@@ -81,27 +89,33 @@ pub async fn connection_tracked(
                         Ok(params) => params,
                         Err(_) => { write_line(&mut writer, &error(request.id, ErrorKind::InvalidParams)).await?; continue; }
                     };
+                    // A connection cannot realistically allocate u64::MAX subscriptions.
+                    subscription_id = subscription_id.checked_add(1).ok_or_else(|| anyhow::anyhow!("subscription id exhausted"))?;
                     let receiver = core.subscribe();
-                    let high = core.readers().execute(|conn| Ok(regia_storage::ReadStore::new(conn).last_host_seq()?)).await?;
-                    let mut position = params.after_host_seq.unwrap_or(high).min(high);
-                    let mut count = 0;
-                    if params.after_host_seq.is_some_and(|seq| seq <= i64::MAX as u64) {
-                        loop {
-                            let page = core.readers().execute(move |conn| Ok(regia_storage::ReadStore::new(conn).events_after(position, 256)?)).await?;
-                            let mut finished = true;
-                            for event in page {
-                                if event.host_seq > high { break; }
-                                position = event.host_seq;
-                                count += 1;
-                                write_line(&mut writer, &Notification::new(methods::NOTIFY_EVENT, event)?).await?;
-                                finished = false;
-                            }
-                            if finished || position >= high { break; }
-                        }
-                    }
-                    cursor = params.after_host_seq.filter(|seq| *seq <= i64::MAX as u64).unwrap_or(high).max(high);
+                    let requested = params.after_host_seq;
+                    let (high, replay_count) = core.readers().execute(move |conn| {
+                        let high = regia_storage::ReadStore::new(conn).last_host_seq()?;
+                        let position = requested.filter(|seq| *seq <= i64::MAX as u64).unwrap_or(high).min(high);
+                        let count: u64 = conn.query_row("SELECT count(*) FROM events WHERE host_seq > ?1 AND host_seq <= ?2", (position as i64, high as i64), |row| row.get(0))?;
+                        Ok((high, count))
+                    }).await?;
+                    let position = params.after_host_seq.filter(|seq| *seq <= i64::MAX as u64).unwrap_or(high).min(high);
+                    let live_cursor = params.after_host_seq.filter(|seq| *seq <= i64::MAX as u64).unwrap_or(high).max(high);
                     subscription = Some(receiver);
-                    write_line(&mut writer, &Response::ok(request.id, EventsSubscribeResult { after_host_seq: cursor, replayed: count })?).await?;
+                    replay = Some((position, high, live_cursor));
+                    write_line(&mut writer, &Response::ok(request.id, EventsSubscribeResult { after_host_seq: live_cursor, replayed: replay_count, subscription_id })?).await?;
+                    continue;
+                }
+                if request.method == methods::EVENTS_UNSUBSCRIBE {
+                    let params: methods::EventsUnsubscribeParams = match serde_json::from_value(request.params) {
+                        Ok(params) => params,
+                        Err(_) => { write_line(&mut writer, &error(request.id, ErrorKind::InvalidParams)).await?; continue; }
+                    };
+                    if params.subscription_id == subscription_id {
+                        subscription = None;
+                        replay = None;
+                    }
+                    write_line(&mut writer, &Response::ok(request.id, json!({}))?).await?;
                     continue;
                 }
                 if request.method == methods::DAEMON_SHUTDOWN {
@@ -117,15 +131,32 @@ pub async fn connection_tracked(
             Some(response) = requests.join_next(), if !requests.is_empty() => {
                 write_line(&mut writer, &response??).await?;
             }
-            event = async { match subscription.as_mut() { Some(receiver) => receiver.recv().await, None => std::future::pending().await } } => {
+            _ = std::future::ready(()), if replay.is_some() => {
+                let (mut position, high, live_cursor) = replay.take().unwrap();
+                let page = core.readers().execute(move |conn| Ok(regia_storage::ReadStore::new(conn).events_after(position, 256)?)).await?;
+                let mut finished = true;
+                for event in page {
+                    if event.host_seq > high { break; }
+                    position = event.host_seq;
+                    write_line(&mut writer, &event_notification(event, subscription_id)?).await?;
+                    finished = false;
+                }
+                if finished || position >= high {
+                    cursor = live_cursor;
+                    write_line(&mut writer, &Notification::new(methods::NOTIFY_REPLAY_COMPLETE, json!({"subscription_id": subscription_id, "after_host_seq": high}))?).await?;
+                } else {
+                    replay = Some((position, high, live_cursor));
+                }
+            }
+            event = async { match subscription.as_mut() { Some(receiver) => receiver.recv().await, None => std::future::pending().await } }, if replay.is_none() => {
                 match event {
                     Ok(event) if event.host_seq > cursor => {
                         cursor = event.host_seq;
-                        write_line(&mut writer, &Notification::new(methods::NOTIFY_EVENT, event)?).await?;
+                        write_line(&mut writer, &event_notification(event, subscription_id)?).await?;
                     }
                     Ok(_) => {},
                     Err(broadcast::error::RecvError::Lagged(missed)) => {
-                        let _ = write_line(&mut writer, &Notification::new(methods::NOTIFY_LAGGED, json!({"missed": missed}))?).await;
+                        let _ = write_line(&mut writer, &Notification::new(methods::NOTIFY_LAGGED, methods::LaggedParams { missed, subscription_id })?).await;
                         break;
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
@@ -138,6 +169,18 @@ pub async fn connection_tracked(
 
 async fn dispatch(core: &Core, request: Request, started_ms: i64) -> Response {
     let id = request.id;
+    if matches!(request.method.as_str(), methods::THREAD_SEND | methods::THREAD_CREATE)
+        && request.params.as_object().is_some_and(|params| {
+            params
+                .values()
+                .any(|value| value.as_str().is_some_and(|text| text.len() > 1024 * 1024))
+        })
+    {
+        return Response::err(
+            id,
+            ProtocolError::new(ErrorKind::InvalidParams).param("reason", "message_too_large"),
+        );
+    }
     let result: Result<Value, ProtocolError> = match request.method.as_str() {
         methods::DAEMON_STATUS => core
             .readers()
@@ -154,6 +197,7 @@ async fn dispatch(core: &Core, request: Request, started_ms: i64) -> Response {
                     started_ms,
                     last_host_seq,
                     running_threads: threads.iter().filter(|thread| thread.active_turn.is_some()).count() as u32,
+                    active_subscriptions: core.store().subscriber_count(),
                 })
             })
             .map_err(map_error),

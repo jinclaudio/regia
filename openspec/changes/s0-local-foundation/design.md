@@ -37,6 +37,8 @@ crates/
 与 hc、Codex App Server、MCP 一致，调试时可直接用 `socat` 或管道。方法命名 `noun.verb`（`thread.create`、`thread.send`、`turn.cancel`、`permission.respond`、`events.subscribe`、`events.page`）。错误 `data` 字段固定为 `{ "kind": "<snake_case>", "params": {...} }`。协议版本 `major.minor`，主版本不同即拒绝。
 替代：gRPC / Cap'n Proto——跨 SSH stdio 与调试成本更高，否决。
 
+S0 将超大事件限制并截断后持久化。事件分块传输及按引用读取完整内容延后至 S3 设计。
+
 ### D3 存储
 rusqlite（bundled）+ WAL，单写线程（专用 OS 线程 + 通道），读用连接池。表：`threads`、`native_sessions`、`turns`、`events(host_seq PK, thread_id, thread_seq, kind, payload_json, native_ref)`、`native_events`、`commands(command_id PK, result_json)`、`permission_requests`、`meta`。seq 在写事务内分配；事件先提交再广播（tokio broadcast + 每客户端有界队列）。迁移用内嵌 SQL 文件 + `meta.schema_version`。
 

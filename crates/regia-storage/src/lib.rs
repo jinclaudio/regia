@@ -244,6 +244,94 @@ pub const HOST_SEQ_HIGH_WATER_KEY: &str = "host_seq_high_water";
 /// SQLite 的 `INTEGER` 是有符号 64 位；序号与游标都不能超过该上界。
 pub const SQLITE_MAX_SEQ: u64 = i64::MAX as u64;
 
+fn limit_event(event: &mut Event) -> Result<()> {
+    let limit = std::env::var("REGIA_MAX_EVENT_BYTES")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(4 * 1024 * 1024)
+        .clamp(1024, 16 * 1024 * 1024);
+    limit_event_to(event, limit)
+}
+
+fn shrink_payload(payload: &mut EventPayload, budget: usize, native_type: &mut Option<String>) -> bool {
+    let truncate = |text: &mut String| {
+        let mut end = budget.min(text.len());
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+    };
+    let summarize = |value: &mut Value| {
+        *value = Value::String(if budget == 0 { "".into() } else { "[truncated]".into() });
+    };
+    match payload {
+        EventPayload::UserMessage { text } | EventPayload::TextDelta { text } | EventPayload::Reasoning { text } => {
+            truncate(text)
+        }
+        EventPayload::TurnStarted => {}
+        EventPayload::ToolCall { input, .. } | EventPayload::PermissionRequest { input, .. } => summarize(input),
+        EventPayload::ToolUpdate { output, .. } => {
+            if let Some(text) = output {
+                truncate(text);
+            }
+        }
+        EventPayload::PermissionResolved { .. } => {}
+        EventPayload::FileChange { .. } => {}
+        EventPayload::Usage { .. } => {}
+        EventPayload::TurnEnd { reason, .. } => {
+            if let Some(text) = reason {
+                truncate(text);
+            }
+        }
+        EventPayload::Error { detail, .. } => {
+            if let Some(text) = detail {
+                truncate(text);
+            }
+        }
+        EventPayload::NativeEvent { raw, .. } => {
+            if !raw.is_null() {
+                *native_type = Some(raw.get("type").and_then(Value::as_str).unwrap_or("unknown").to_owned());
+            }
+            *raw = Value::Null;
+            return true;
+        }
+        EventPayload::NativeSessionAssigned { .. } => {}
+        EventPayload::Unknown { raw, .. } => {
+            raw.clear();
+            return true;
+        }
+    }
+    false
+}
+
+fn limit_event_to(event: &mut Event, limit: usize) -> Result<()> {
+    let original = serde_json::to_vec(event)?.len();
+    if original <= limit {
+        return Ok(());
+    }
+    event.truncated = Some(true);
+    event.original_bytes = Some(original as u64);
+    let replaceable = shrink_payload(
+        &mut event.payload,
+        limit.saturating_sub(512) / 6,
+        &mut event.native_type,
+    );
+    if serde_json::to_vec(event)?.len() > limit {
+        shrink_payload(&mut event.payload, 0, &mut event.native_type);
+        if !replaceable {
+            event.native_type = None;
+        }
+        if replaceable && serde_json::to_vec(event)?.len() > limit {
+            event.native_type = None;
+            event.payload = EventPayload::Error {
+                code: "event_too_large".into(),
+                detail: None,
+            };
+        }
+    }
+    Ok(())
+}
+
 /// 把游标转换为可绑定的 `i64`；超出上界返回 `None`（调用方按空页处理）。
 fn bindable_seq(value: u64) -> Option<i64> {
     i64::try_from(value).ok()
@@ -295,6 +383,7 @@ pub fn append_in_tx(tx: &Transaction<'_>, redactor: &Redactor, batch: Vec<NewEve
         )?;
         for mut item in batch {
             redactor.redact_event(&mut item.event);
+            limit_event(&mut item.event)?;
             // 先校验引用，再分配序号：失败批次不消耗任何编号。
             validate_turn_ref(tx, item.thread_id, item.turn_id)?;
             if let Some(native_ref) = item.event.native_ref {
@@ -1463,4 +1552,77 @@ fn row_to_native_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<NativeEventR
         ts_ms: row.get(4)?,
         raw,
     })
+}
+
+#[cfg(test)]
+mod truncation_tests {
+    use super::*;
+    use regia_protocol::event::PermissionDecision;
+    use serde_json::json;
+
+    #[test]
+    fn all_control_payloads_preserve_types_and_identity() {
+        let request_id = PermissionRequestId::new();
+        let large = "x".repeat(2048);
+        let cases = vec![
+            EventPayload::TurnStarted,
+            EventPayload::TurnEnd {
+                outcome: TurnOutcome::Interrupted,
+                reason: Some(large.clone()),
+            },
+            EventPayload::PermissionRequest {
+                request_id,
+                tool: "shell".into(),
+                input: json!({"data": large}),
+            },
+            EventPayload::PermissionResolved {
+                request_id,
+                decision: PermissionDecision::Allow,
+            },
+            EventPayload::UserMessage { text: "x".repeat(2048) },
+            EventPayload::NativeSessionAssigned {
+                native_session_id: NativeSessionId("session-1".into()),
+            },
+            EventPayload::ToolCall {
+                call_id: "call-1".into(),
+                tool: "shell".into(),
+                input: json!({"data": "x".repeat(2048)}),
+            },
+        ];
+        for payload in cases {
+            let before = serde_json::to_value(&payload).unwrap();
+            let mut event = Event::from(payload);
+            event.native_type = Some("x".repeat(2048));
+            limit_event_to(&mut event, 1024).unwrap();
+            let after = serde_json::to_value(&event.payload).unwrap();
+            assert_eq!(before["type"], after["type"]);
+            for field in [
+                "request_id",
+                "tool",
+                "call_id",
+                "outcome",
+                "decision",
+                "native_session_id",
+            ] {
+                assert_eq!(before.get(field), after.get(field), "field {field}");
+            }
+            assert_eq!(event.truncated, Some(true));
+            assert!(event.original_bytes.unwrap() > 1024);
+            assert!(serde_json::to_vec(&event).unwrap().len() <= 1024);
+        }
+    }
+
+    #[test]
+    fn oversized_identity_is_preserved_even_if_it_exceeds_limit() {
+        let id = "i".repeat(2048);
+        let mut event = Event::from(EventPayload::ToolCall {
+            call_id: id.clone(),
+            tool: "tool".into(),
+            input: json!({"data": "x".repeat(2048)}),
+        });
+        limit_event_to(&mut event, 1024).unwrap();
+        assert!(
+            matches!(event.payload, EventPayload::ToolCall { call_id, input: Value::String(ref value), .. } if call_id == id && value.is_empty())
+        );
+    }
 }

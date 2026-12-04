@@ -1,0 +1,10 @@
+---
+source: crates/regia-protocol/tests/snapshots.rs
+expression: truncated
+---
+{
+  "type": "text_delta",
+  "text": "partial",
+  "truncated": true,
+  "original_bytes": 4096
+}

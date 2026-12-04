@@ -13,6 +13,7 @@ pub const THREAD_SEND: &str = "thread.send";
 pub const TURN_CANCEL: &str = "turn.cancel";
 pub const PERMISSION_RESPOND: &str = "permission.respond";
 pub const EVENTS_SUBSCRIBE: &str = "events.subscribe";
+pub const EVENTS_UNSUBSCRIBE: &str = "events.unsubscribe";
 pub const EVENTS_PAGE: &str = "events.page";
 pub const PROVIDER_LIST: &str = "provider.list";
 pub const DAEMON_STATUS: &str = "daemon.status";
@@ -21,6 +22,7 @@ pub const DAEMON_SHUTDOWN: &str = "daemon.shutdown";
 /// daemon → 客户端通知。
 pub const NOTIFY_EVENT: &str = "event";
 pub const NOTIFY_LAGGED: &str = "lagged";
+pub const NOTIFY_REPLAY_COMPLETE: &str = "replay_complete";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HelloParams {
@@ -99,6 +101,9 @@ pub struct TurnCancelParams {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PermissionRespondParams {
     pub command_id: CommandId,
+    /// 可选的所属 Thread，用于校验请求归属；旧客户端可省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<ThreadId>,
     pub request_id: PermissionRequestId,
     pub decision: PermissionDecision,
 }
@@ -108,6 +113,11 @@ pub struct EventsSubscribeParams {
     /// 从该 host_seq 之后开始补发；None 表示只要实时事件。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after_host_seq: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EventsUnsubscribeParams {
+    pub subscription_id: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -143,6 +153,8 @@ pub struct DaemonStatus {
     pub started_ms: i64,
     pub last_host_seq: u64,
     pub running_threads: u32,
+    #[serde(default)]
+    pub active_subscriptions: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -170,9 +182,11 @@ pub struct PermissionRespondResult {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EventsSubscribeResult {
-    /// 实时事件将从该 host_seq 之后开始推送；`replayed` 为已补发条数。
+    /// 实时事件将从该 host_seq 之后开始推送；`replayed` 为确认时预计补发条数。
     pub after_host_seq: u64,
     pub replayed: u64,
+    /// 标识此连接上的订阅代际。
+    pub subscription_id: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -184,4 +198,6 @@ pub struct ProviderListResult {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LaggedParams {
     pub missed: u64,
+    /// 标识发生溢出的订阅。
+    pub subscription_id: u64,
 }

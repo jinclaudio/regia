@@ -510,6 +510,9 @@ fn native_events_are_stored_in_receive_order() {
                 event: Event {
                     payload: EventPayload::TextDelta { text: "mapped".into() },
                     native_ref: Some(native_seq),
+                    truncated: None,
+                    original_bytes: None,
+                    native_type: None,
                 },
             },
             // 原生事件本身作为终端节点保存：未映射的 `native_event` 也带 native_ref 指向原始记录。
@@ -523,6 +526,9 @@ fn native_events_are_stored_in_receive_order() {
                         raw: raw_events[1].raw.clone(),
                     },
                     native_ref: Some(raw_events[1].native_seq),
+                    truncated: None,
+                    original_bytes: None,
+                    native_type: None,
                 },
             },
         ])
@@ -778,6 +784,9 @@ fn native_refs_must_resolve_to_a_matching_native_event() {
             event: Event {
                 payload: EventPayload::TextDelta { text: "mapped".into() },
                 native_ref: Some(native_ref),
+                truncated: None,
+                original_bytes: None,
+                native_type: None,
             },
         }]
     };

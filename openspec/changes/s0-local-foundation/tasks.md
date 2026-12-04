@@ -43,8 +43,8 @@
 
 ## 7. 调试 CLI 与客户端库
 
-- [ ] 7.1 `regia-client`：连接、hello、请求、订阅游标、自动重连；验证对真实 daemon 的集成测试
-- [ ] 7.2 `regia` CLI：`daemon status/stop`、`thread new/list/show/send/cancel`、`permission respond`、`events tail --after`；验证端到端脚本：用 fake 与真实 Provider 各跑一轮对话
+- [x] 7.1 `regia-client`：连接、hello、请求、订阅游标、自动重连；验证对真实 daemon 的集成测试
+- [x] 7.2 `regia` CLI：`daemon status/stop`、`thread new/list/show/send/cancel`、`permission respond`、`events tail --after`；验证端到端脚本：用 fake 与真实 Provider 各跑一轮对话
 
 ## 8. 桌面客户端
 

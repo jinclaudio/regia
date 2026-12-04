@@ -80,7 +80,7 @@ struct QueueLimits {
 }
 
 pub const DEFAULT_EVENT_QUEUE_ITEMS: usize = 4096;
-pub const DEFAULT_EVENT_QUEUE_BYTES: usize = 16 * 1024 * 1024;
+pub const DEFAULT_EVENT_QUEUE_BYTES: usize = 32 * 1024 * 1024;
 
 impl EventChannel {
     pub(crate) fn report_overflow(&self, turn_id: Option<TurnId>) {

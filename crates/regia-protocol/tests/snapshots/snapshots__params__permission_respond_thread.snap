@@ -1,0 +1,10 @@
+---
+source: crates/regia-protocol/tests/snapshots.rs
+expression: "PermissionRespondParams\n{\n    command_id: command(), thread_id: Some(thread()), request_id:\n    permission(), decision: regia_protocol::event::PermissionDecision::Deny\n}"
+---
+{
+  "command_id": "01930000-0000-7000-8000-000000000003",
+  "thread_id": "01930000-0000-7000-8000-000000000001",
+  "request_id": "01930000-0000-7000-8000-000000000004",
+  "decision": "deny"
+}

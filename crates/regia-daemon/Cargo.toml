@@ -23,6 +23,7 @@ serde_json.workspace = true
 serde.workspace = true
 
 [dev-dependencies]
+regia-client.workspace = true
 tempfile = "3"
 rustix = { version = "1", features = ["process"] }
 

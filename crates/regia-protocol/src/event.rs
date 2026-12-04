@@ -25,6 +25,12 @@ pub struct Event {
     /// 来源原生事件的引用（存储中 native_events 的序号），用于诊断。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_ref: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_type: Option<String>,
 }
 
 impl From<EventPayload> for Event {
@@ -32,6 +38,9 @@ impl From<EventPayload> for Event {
         Self {
             payload,
             native_ref: None,
+            truncated: None,
+            original_bytes: None,
+            native_type: None,
         }
     }
 }
@@ -209,6 +218,7 @@ enum KnownPayload {
     },
     NativeEvent {
         provider: String,
+        #[serde(default, skip_serializing_if = "Value::is_null")]
         raw: Value,
     },
     NativeSessionAssigned {

@@ -106,13 +106,26 @@ async fn turn_in_progress_and_permission_already_decided() {
         err.downcast_ref::<regia_storage::StorageError>(),
         Some(regia_storage::StorageError::TurnInProgress(_))
     ));
+    let wrong = PermissionRespondParams {
+        thread_id: Some(regia_protocol::ids::ThreadId::new()),
+        command_id: CommandId::new(),
+        request_id,
+        decision: PermissionDecision::Deny,
+    };
+    let err = core.permission_command(wrong).await.unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<regia_protocol::ProtocolError>().unwrap().kind,
+        regia_protocol::ErrorKind::NotFound
+    );
     let params = PermissionRespondParams {
+        thread_id: Some(thread.thread_id),
         command_id: CommandId::new(),
         request_id,
         decision: PermissionDecision::Allow,
     };
     core.permission_command(params).await.unwrap();
     let duplicate = PermissionRespondParams {
+        thread_id: None,
         command_id: CommandId::new(),
         request_id,
         decision: PermissionDecision::Deny,
@@ -222,11 +235,13 @@ async fn concurrent_permission_responses_accept_only_one() {
         }
     };
     let one = PermissionRespondParams {
+        thread_id: None,
         command_id: CommandId::new(),
         request_id,
         decision: PermissionDecision::Allow,
     };
     let two = PermissionRespondParams {
+        thread_id: None,
         command_id: CommandId::new(),
         request_id,
         decision: PermissionDecision::Deny,

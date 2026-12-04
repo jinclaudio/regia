@@ -5,25 +5,26 @@
 
 - 传输：Unix socket 或 stdio，每条消息一行 UTF-8 JSON（消息内不得含裸换行）。
 - 编码：JSON-RPC 2.0。请求可并发；daemon 主动推送的事件使用无 `id` 的通知。
-- 本版本：`0.1`。
+- 本版本：`0.2`。
 
 ## 版本规则
 
 协议版本为 `major.minor`：
 
 - `major` 不同即不兼容。daemon 必须返回 `protocol_incompatible` 并关闭连接。
-- `minor` 不同视为兼容：客户端与 daemon 都必须忽略不认识的字段；新增方法、通知、错误码
+- `minor` 不同通常视为兼容：客户端与 daemon 都必须忽略不认识的字段；新增方法、通知、错误码
   与事件类型只会追加，不改变既有含义。
 - 旧客户端遇到不认识的 `event.type` 时必须保留该事件（原始类型与 JSON 原样保留），
   照常推进 `host_seq`，不得因未知类型断开或丢弃整条消息。
 - 客户端必须在连接建立后首先发送 `hello`。在 `hello` 之前调用其他方法返回 `handshake_required`。
+- 0.2 客户端依赖订阅代际，要求 daemon 的 minor 至少为 2；旧版本返回结构化版本不兼容错误。
 
 ```json
-{"jsonrpc":"2.0","id":1,"method":"hello","params":{"protocol":{"major":0,"minor":1},"client_name":"regia-cli","client_version":"0.0.1"}}
+{"jsonrpc":"2.0","id":1,"method":"hello","params":{"protocol":{"major":0,"minor":2},"client_name":"regia-cli","client_version":"0.0.1"}}
 ```
 
 ```json
-{"jsonrpc":"2.0","id":1,"result":{"protocol":{"major":0,"minor":1},"daemon_version":"0.0.1","host_id":"01930000-0000-7000-8000-000000000005","capabilities":["thread.send","events.page"]}}
+{"jsonrpc":"2.0","id":1,"result":{"protocol":{"major":0,"minor":2},"daemon_version":"0.0.1","host_id":"01930000-0000-7000-8000-000000000005","capabilities":["thread.send","events.page"]}}
 ```
 
 ## 请求与响应
@@ -77,6 +78,9 @@
 | `internal` | 内部错误 | - |
 
 未知 `kind` 必须按不透明值处理，不得导致客户端崩溃。
+
+恢复 Thread 时若 Provider 已不认识原生会话，返回 `provider_unavailable`，参数包含
+`provider`、`reason: "native_session_unknown"` 和 `native_session_id`。Thread 本身仍可查询。
 
 ## 幂等
 
@@ -159,6 +163,9 @@
 
 ### permission.respond
 
+参数可携带 `thread_id`，daemon 在执行决议前验证权限请求属于该 Thread；不匹配返回
+`not_found`。为兼容旧客户端，省略该字段时仍按请求 ID 定位。
+
 ```json
 {"jsonrpc":"2.0","id":7,"method":"permission.respond","params":{"command_id":"01930000-0000-7000-8000-000000000023","request_id":"01930000-0000-7000-8000-000000000004","decision":"allow_for_session"}}
 ```
@@ -210,11 +217,13 @@ daemon 主动推送的消息不带 `id`。
 
 ### event
 
+daemon 在每条连接内从 1 开始递增分配 `subscription_id`，确认以及每条 `event`、`lagged` 通知均必须携带该标识。客户端通过代际过滤旧订阅的在途通知。`event` 的其他字段保持事件信封格式。
+
 `event` 通知的 `params` 是事件信封。事件先写入存储、再推送；客户端可用 `host_seq` 在断线后补发，
 因此推送过的任何事件都能再次按游标取得。
 
 ```json
-{"jsonrpc":"2.0","method":"event","params":{"host_seq":42,"thread_id":"01930000-0000-7000-8000-000000000001","thread_seq":7,"turn_id":"01930000-0000-7000-8000-000000000002","ts_ms":1767000000000,"event":{"type":"permission_request","request_id":"01930000-0000-7000-8000-000000000004","tool":"Bash","input":{"command":"ls"}}}}
+{"jsonrpc":"2.0","method":"event","params":{"subscription_id":1,"host_seq":42,"thread_id":"01930000-0000-7000-8000-000000000001","thread_seq":7,"turn_id":"01930000-0000-7000-8000-000000000002","ts_ms":1767000000000,"event":{"type":"permission_request","request_id":"01930000-0000-7000-8000-000000000004","tool":"Bash","input":{"command":"ls"}}}}
 ```
 
 事件类型（`event.type`）为 `user_message`、`turn_started`、`text_delta`、`reasoning`、`tool_call`、
@@ -242,7 +251,7 @@ daemon 重启后恢复会话。客户端应把它并入该 Thread 的历史，�
 `events.subscribe` 携带 `after_host_seq`。
 
 ```json
-{"jsonrpc":"2.0","method":"lagged","params":{"missed":128}}
+{"jsonrpc":"2.0","method":"lagged","params":{"missed":128,"subscription_id":1}}
 ```
 
 ## 事件订阅与游标
@@ -251,11 +260,22 @@ daemon 重启后恢复会话。客户端应把它并入该 Thread 的历史，�
 `after_host_seq + 1` 起的所有已存储事件，再无缝切换到实时事件；补发与实时切换不得丢失或重复。
 `after_host_seq` 缺失时只推送实时事件。游标大于 `9223372036854775807`
 （SQLite `INTEGER` 上界）时没有可补发的事件，daemon 直接进入实时推送阶段。
+客户端将「只要实时」定义为首次调用时刻之后的事件：先读取高水位 B，首次订阅及所有重试均使用 B 或之后已交付的游标。
+这里的基准时刻是客户端首次订阅前由 `daemon.status` 读取高水位的时刻；daemon 直接接收缺省游标时则以该连接读取高水位的时刻为准。
+daemon 在补发前确认订阅，`after_host_seq` 是补发高水位（或更大的请求游标），`replayed` 是该高水位以内待补发的事件数量。补发结束后发送带 `subscription_id` 和 `after_host_seq` 的 `replay_complete` 通知。客户端在等待确认时使用固定超时，补发期间以当前代际的游标推进刷新空闲超时。
 
 ```json
 {"jsonrpc":"2.0","id":11,"method":"events.subscribe","params":{"after_host_seq":41}}
 ```
 
 ```json
-{"jsonrpc":"2.0","id":11,"result":{"after_host_seq":41,"replayed":20}}
+{"jsonrpc":"2.0","id":11,"result":{"after_host_seq":61,"replayed":20,"subscription_id":1}}
 ```
+
+`events.unsubscribe` 接受 `subscription_id`，仅释放同一连接上匹配的订阅；连接关闭也释放订阅。
+
+```json
+{"jsonrpc":"2.0","id":12,"method":"events.unsubscribe","params":{"subscription_id":1}}
+```
+
+用户输入字符串上限为 1 MiB，超限返回 `invalid_params` 和 `reason: message_too_large`。持久化事件默认上限为 4 MiB，可通过 `REGIA_MAX_EVENT_BYTES` 设置（范围 1 KiB 至 16 MiB）。超限事件携带 `truncated: true` 和 `original_bytes`；控制类事件保留类型及身份、控制字段，缩减自由文本和 JSON 输入。原生事件省略原始内容并保留类型。身份字段本身超过上限时优先保留身份，事件可能仍超出上限；仅原生或未知事件在缩减后仍超限时替换为 `event_too_large`。客户端遇到超出其队列字节上限的事件时交付同游标的本地占位错误。

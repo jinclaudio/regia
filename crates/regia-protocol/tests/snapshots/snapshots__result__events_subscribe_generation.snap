@@ -1,0 +1,9 @@
+---
+source: crates/regia-protocol/tests/snapshots.rs
+expression: "EventsSubscribeResult\n{ after_host_seq: 42, replayed: 1, subscription_id: Some(7) }"
+---
+{
+  "after_host_seq": 42,
+  "replayed": 1,
+  "subscription_id": 7
+}

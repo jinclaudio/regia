@@ -102,6 +102,10 @@ impl StorageWriter {
     pub fn subscribe(&self) -> broadcast::Receiver<EventEnvelope> {
         self.events.subscribe()
     }
+
+    pub fn subscriber_count(&self) -> usize {
+        self.events.receiver_count()
+    }
 }
 
 /// Bounded pool of SQLite connections opened with read-only flags.
@@ -217,7 +221,7 @@ struct ManagedSession {
 
 /// Maximum events and serialized payload bytes buffered per provider session.
 pub const DEFAULT_EVENT_BUFFER_ITEMS: usize = 4096;
-pub const DEFAULT_EVENT_BUFFER_BYTES: usize = 16 * 1024 * 1024;
+pub const DEFAULT_EVENT_BUFFER_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
 pub struct EventBufferLimits {
@@ -703,9 +707,17 @@ impl Core {
         let session = tokio::select! {
             result = async {
                 if context.resume.is_some() {
-                    adapter.resume_session(context).await
+                    adapter.resume_session(context).await.map_err(|error| match error {
+                        ProviderError::UnknownSession { native_session_id } => anyhow::Error::from(
+                            regia_protocol::ProtocolError::new(regia_protocol::ErrorKind::ProviderUnavailable)
+                                .param("provider", info.provider.clone())
+                                .param("reason", "native_session_unknown")
+                                .param("native_session_id", native_session_id),
+                        ),
+                        other => other.into(),
+                    })
                 } else {
-                    adapter.start_session(context).await
+                    adapter.start_session(context).await.map_err(anyhow::Error::from)
                 }
             } => result?,
             _ = stop.wait_for(|stopping| *stopping) => return Err(regia_protocol::ProtocolError::new(regia_protocol::ErrorKind::ShuttingDown).into()),
@@ -1364,6 +1376,14 @@ impl Core {
                     .optional()?)
             })
             .await?;
+        if let Some(expected) = params.thread_id
+            && thread.as_deref() != Some(expected.to_string().as_str())
+        {
+            let error: anyhow::Error =
+                regia_protocol::ProtocolError::not_found("permission_request", request_id).into();
+            self.save_known_error(&id, "permission.respond", &error).await?;
+            return Err(error);
+        }
         let sessions = self.sessions.lock().await;
         let thread_id = sessions.keys().find(|tid| Some(tid.to_string()) == thread).copied();
         drop(sessions);
@@ -1659,8 +1679,10 @@ mod tests {
         };
         let first = core.send_command(params.clone()).await.unwrap_err();
         let replay = core.send_command(params).await.unwrap_err();
-        let first: regia_protocol::ProtocolError = first.downcast::<ProviderError>().unwrap().into();
+        let first = first.downcast::<regia_protocol::ProtocolError>().unwrap();
         let replay = replay.downcast::<regia_protocol::ProtocolError>().unwrap();
+        assert_eq!(first.kind, regia_protocol::ErrorKind::ProviderUnavailable);
+        assert_eq!(first.params["reason"], "native_session_unknown");
         assert_eq!(
             serde_json::to_value(first).unwrap(),
             serde_json::to_value(replay).unwrap()

@@ -234,7 +234,7 @@ async fn recovery_after_signal(graceful: bool) {
     let mut interrupted = false;
     loop {
         let event = next(&mut lines).await;
-        if event["id"] == 6 {
+        if event["method"] == "replay_complete" {
             break;
         }
         if event["params"]["event"]["type"] == "turn_end" && event["params"]["event"]["outcome"] == "interrupted" {

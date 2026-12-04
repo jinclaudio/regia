@@ -1,7 +1,8 @@
 ---
 source: crates/regia-protocol/tests/snapshots.rs
-expression: "LaggedParams { missed: 128 }"
+expression: "LaggedParams { missed: 128, subscription_id: 7 }"
 ---
 {
-  "missed": 128
+  "missed": 128,
+  "subscription_id": 7
 }
