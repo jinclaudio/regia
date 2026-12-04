@@ -352,7 +352,7 @@ async fn lease_is_released_after_close_and_reusable() {
     let native = session.native_session_id().expect("native id");
     session.close().await.expect("close");
 
-    let mut resumed = adapter
+    let resumed = adapter
         .resume_session(SessionContext::new(dir.path()).resume_from(native.clone()))
         .await
         .expect("first resume");

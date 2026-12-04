@@ -52,6 +52,11 @@ pub trait SessionDriver: Send + Sync + std::fmt::Debug {
         decision: PermissionDecision,
     ) -> Result<(), ProviderError>;
 
+    /// 强制终止并等待回收。
+    async fn force_terminate(&self) -> Result<(), ProviderError> {
+        self.close().await
+    }
+
     /// 释放会话资源（终止 Agent 进程/连接）并等待后台任务结束。幂等。
     async fn close(&self) -> Result<(), ProviderError> {
         Ok(())
@@ -160,11 +165,16 @@ impl Session {
         self.driver.respond_permission(request_id, decision).await
     }
 
+    /// 强制终止进程组并等待回收。
+    pub async fn force_terminate(&self) -> Result<(), ProviderError> {
+        self.driver.force_terminate().await
+    }
+
     /// 主动释放会话：驱动唤醒后台任务、发出最终事件、释放发送端，随后事件流结束。
     ///
     /// 已入队的事件仍可读出；读完后再调用 [`EventStream::recv`] 会返回 `None`。
     /// 这里只发「关闭请求」，EOF 由驱动的后台任务 drop 发送端触发，因此终止事件不会被吞掉。
-    pub async fn close(&mut self) -> Result<(), ProviderError> {
+    pub async fn close(&self) -> Result<(), ProviderError> {
         let result = self.driver.close().await;
         self.control.request_close();
         result

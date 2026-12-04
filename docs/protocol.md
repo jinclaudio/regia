@@ -82,18 +82,20 @@
 
 产生副作用的方法必须携带客户端生成的 `command_id`（UUID）。daemon 以 `command_id` 为键记录首次结果：
 
-- 相同 `command_id` 的重复请求返回首次结果，不重复执行副作用。
+- 首次结果已保存时，相同 `command_id` 的重复请求返回首次结果，不重复执行副作用。
 - 不同 `command_id` 视为不同命令，即使参数相同。
 - 每个产生副作用的请求（含文档中的每个示例）都必须使用不同的 `command_id`。
 - 同一 `command_id` 不能再用于另一个方法：daemon 在解码结果前比对已存储的 `method`，
   不一致时返回 `command_id_conflict`，不会把旧结果当作新方法的结果。
+- 如果 daemon 在外部副作用执行过程中崩溃，且无法判断结果，重试返回 `internal`，其 `params` 包含
+  `reason: "command_outcome_unknown"` 和 `command_id`。daemon 不会自动重复执行；此情况下无法保证返回首次结果。
 
 ```json
-{"jsonrpc":"2.0","id":4,"method":"thread.create","params":{"command_id":"01930000-0000-7000-8000-000000000021","provider":"claude_code","cwd":"/home/user/project","title":"demo"}}
+{"jsonrpc":"2.0","id":4,"method":"thread.create","params":{"command_id":"01930000-0000-7000-8000-000000000021","provider":"claude-code","cwd":"/home/user/project","title":"demo"}}
 ```
 
 ```json
-{"jsonrpc":"2.0","id":4,"result":{"thread":{"thread_id":"01930000-0000-7000-8000-000000000001","provider":"claude_code","cwd":"/home/user/project","title":"demo","status":"idle","created_ms":1767000000000,"last_activity_ms":1767000000000,"last_thread_seq":0}}}
+{"jsonrpc":"2.0","id":4,"result":{"thread":{"thread_id":"01930000-0000-7000-8000-000000000001","provider":"claude-code","cwd":"/home/user/project","title":"demo","status":"idle","created_ms":1767000000000,"last_activity_ms":1767000000000,"last_thread_seq":0}}}
 ```
 
 ## 方法
@@ -113,7 +115,7 @@
 | `daemon.status` | 无 | `DaemonStatus` | - |
 | `daemon.shutdown` | 无 | `{}` | - |
 
-方法名为 `noun.verb`，未列出的方法一律返回 `method_not_found`。
+方法名为 `noun.verb`，未列出的方法一律返回 `method_not_found`。Provider ID 是数据而不是封闭枚举，客户端必须允许不认识的 ID。
 
 ### thread.list / thread.get
 
@@ -122,7 +124,7 @@
 ```
 
 ```json
-{"jsonrpc":"2.0","id":5,"result":{"threads":[{"thread_id":"01930000-0000-7000-8000-000000000001","provider":"claude_code","cwd":"/home/user/project","title":"demo","status":"waiting_permission","active_turn":"01930000-0000-7000-8000-000000000002","created_ms":1767000000000,"last_activity_ms":1767000000000,"last_thread_seq":7}]}}
+{"jsonrpc":"2.0","id":5,"result":{"threads":[{"thread_id":"01930000-0000-7000-8000-000000000001","provider":"claude-code","cwd":"/home/user/project","title":"demo","status":"waiting_permission","active_turn":"01930000-0000-7000-8000-000000000002","created_ms":1767000000000,"last_activity_ms":1767000000000,"last_thread_seq":7}]}}
 ```
 
 ```json
@@ -130,7 +132,7 @@
 ```
 
 ```json
-{"jsonrpc":"2.0","id":12,"result":{"thread_id":"01930000-0000-7000-8000-000000000001","provider":"claude_code","cwd":"/home/user/project","title":"demo","status":"idle","created_ms":1767000000000,"last_activity_ms":1767000000000,"last_thread_seq":7}}
+{"jsonrpc":"2.0","id":12,"result":{"thread_id":"01930000-0000-7000-8000-000000000001","provider":"claude-code","cwd":"/home/user/project","title":"demo","status":"idle","created_ms":1767000000000,"last_activity_ms":1767000000000,"last_thread_seq":7}}
 ```
 
 ### provider.list
@@ -142,7 +144,7 @@
 ```
 
 ```json
-{"jsonrpc":"2.0","id":13,"result":{"providers":[{"id":"claude_code","available":true,"version":"2.1.335","capabilities":["resume","permissions"]},{"id":"codex","available":false,"capabilities":[],"unavailable_reason":"codex not found on PATH"}]}}
+{"jsonrpc":"2.0","id":13,"result":{"providers":[{"id":"claude-code","available":true,"version":"2.1.335","capabilities":["resume","permissions"]},{"id":"codex","available":false,"capabilities":[],"unavailable_reason":"codex not found on PATH"}]}}
 ```
 
 ### turn.cancel
@@ -235,8 +237,9 @@ daemon 重启后恢复会话。客户端应把它并入该 Thread 的历史，�
 
 ### lagged
 
-订阅者消费过慢且超出有界缓冲时，daemon 断开该订阅并发送 `lagged`；客户端应记录最后收到的
-`host_seq`，重新调用 `events.subscribe` 携带 `after_host_seq`。
+订阅者消费过慢且超出有界缓冲时，daemon 断开该订阅。socket 可写时先发送 `lagged`；
+写入长期阻塞并超时时直接关闭连接。客户端应记录最后收到的 `host_seq`，重新调用
+`events.subscribe` 携带 `after_host_seq`。
 
 ```json
 {"jsonrpc":"2.0","method":"lagged","params":{"missed":128}}

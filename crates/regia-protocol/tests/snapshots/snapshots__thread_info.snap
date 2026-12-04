@@ -1,10 +1,10 @@
 ---
 source: crates/regia-protocol/tests/snapshots.rs
-expression: "ThreadInfo\n{\n    thread_id: thread(), provider: \"claude_code\".into(), cwd:\n    \"/home/user/project\".into(), title: Some(\"demo\".into()), status:\n    ThreadStatus::WaitingPermission, active_turn: Some(turn()), created_ms:\n    TS, last_activity_ms: TS, last_thread_seq: 7,\n}"
+expression: "ThreadInfo\n{\n    thread_id: thread(), provider: \"claude-code\".into(), cwd:\n    \"/home/user/project\".into(), title: Some(\"demo\".into()), status:\n    ThreadStatus::WaitingPermission, active_turn: Some(turn()), created_ms:\n    TS, last_activity_ms: TS, last_thread_seq: 7,\n}"
 ---
 {
   "thread_id": "01930000-0000-7000-8000-000000000001",
-  "provider": "claude_code",
+  "provider": "claude-code",
   "cwd": "/home/user/project",
   "title": "demo",
   "status": "waiting_permission",

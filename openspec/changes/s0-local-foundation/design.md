@@ -93,6 +93,10 @@ rusqlite（bundled）+ WAL，单写线程（专用 OS 线程 + 通道），读�
 
 **默认与显式覆盖（实测）**：`thread/start` 的 `cwd`/`model` 之外，`approvalPolicy` 与 `sandbox` 我们**默认不发送**，沿用用户 Codex 自身配置；只有 Adapter 被显式配置过（`CodexConfig.approval_policy` / `.sandbox`，含 live 审批用例）才写入。脚本捕获的默认 `thread/start` 确实不带这两个键，因此 D6 不再声称一定会显式发送。
 
+**`turn/start` 错误分类（2026-12-04）**：0.169.0 的 `JSONRPCErrorError` schema 仅规定整数 `code`、字符串 `message` 和可选 `data`，没有业务错误枚举。实测无效 thread id 返回 `-32600`，空输入返回 `-32603`，因此不能单凭通用错误码判断新回合未启动。仅在未取得原生回合 ID 且错误消息精确为 `turn already in progress` 时，按明确拒绝处理，释放本地槽位并向 Core 返回 `turn_in_progress`，不提交终态。测试中该消息使用的 `-32000` 为脚本模拟值；其他错误仍按可能已接受处理。
+
+**真实重复 `turn/start` 行为（2026-12-04）**：Codex 0.169.0 在活跃回合中收到第二个 `turn/start` 时，实测返回同一个原生回合 ID，而非保证返回 RPC 错误。第二条用户消息可能被并入原回合，起到隐式 steer 的作用；实测原生事件将第二条消息归入同一回合，最终回答也包含了第二条消息的独有标记。Regia 遇到已见过的原生回合 ID 时返回 `turn_in_progress` 并避免创建第二个 Regia 回合，但这不能撤销已被 Codex 并入的输入。精确错误消息路径作为兼容处理保留。
+
 **回合与取消状态机（唯一提交者 = Pump）**：所有入站信息（RPC 响应、通知、服务端请求、写回执、写超时、stdout EOF、进程退出）只经**一条有序队列**进入 Pump；EOF 只能作为该队列的最后一条被处理，因此它之前的响应与通知一定先被消费。回合状态只有 `None`（无回合）/ `Running` / `Unwinding` 三种，取消是**按回合唯一的**中断事务（`CancelTx{waiters, rpc}`），首个 cancel 建立事务并写一次 `turn/interrupt`，并发/重试 cancel 只追加等待者：
 
 | 状态 | 输入 | 新状态 | 动作 / 调用方结果 |
@@ -139,7 +143,7 @@ rusqlite（bundled）+ WAL，单写线程（专用 OS 线程 + 通道），读�
 - 审批：`item/commandExecution/requestApproval`、`item/fileChange/requestApproval`、`item/permissions/requestApproval` 是**服务端发起的 JSON-RPC 请求**（有 `id`），回应写回 `{"decision":"accept|acceptForSession|decline|cancel"}`（权限提升则是原样回传 `permissions` + `scope: turn|session`），`Allow` 与 `AllowForSession` 不降级。请求还带 `availableDecisions`（schema 未声明、线上实际存在），它才是决策白名单：只发其中出现过的值。权限提升请求在实测中不出现（`approvals_reviewer=user` 下网络访问只发 `item/commandExecution/requestApproval`），其形状按快照建模并由离线合成样本覆盖。审批只在需要时出现：`workspace-write` 会直接放行工作目录内的写操作，实测需 `untrusted`+`read-only` 才能稳定触发单次命令审批。回合终止时未决审批随之失效。
 - 取消：`turn/interrupt`，被接受的回合以 `turn/completed` + `status: "interrupted"` 收尾（映射为 `Cancelled`）；回合已结束时服务端回 `-32600 no active turn to interrupt`，视为已完成。
 - steering：`turn/steer` 带 `expectedTurnId` 前置条件，实测可在回合中交付新输入并进入后续输出（`evaluate` 时需拼接增量，服务端会任意切词，如 `ste`/`er`/`-marker`）。
-- 恢复：`thread/resume`（`excludeTurns: true`）在原线程继续，实测跨 App Server 进程保留上下文；**恢复后服务端会补发上一条已结束回合的 `thread/tokenUsage/updated`**，驱动必须丢弃这类不属于任何进行中回合的帧，否则会永久卡住后续帧。
+- 恢复：`thread/resume`（`excludeTurns: false`）在原线程继续，读取历史原生回合 ID 以防重复归属；真实服务器已验证响应包含已完成回合 ID。实测跨 App Server 进程保留上下文；**恢复后服务端会补发上一条已结束回合的 `thread/tokenUsage/updated`**，驱动必须丢弃这类不属于任何进行中回合的帧，否则会永久卡住后续帧。
 - 错误：致命错误以 `error` 通知（`willRetry: false`）到达，随后 `turn/completed` + `status: "failed"`；用不存在的模型名可稳定复现（`modelNotFound`），这份录制已作为 `tests/fixtures/codex/error.jsonl` 提交。
 - 推理增量：本机账号即使打开 `model_reasoning_summary` 也不发 `item/reasoning/{textDelta,summaryTextDelta}`，但服务端确实有这两种通知，因此它们的样本由快照合成（标注来源），并逐个用生产解析路径验证。
 
@@ -147,6 +151,16 @@ rusqlite（bundled）+ WAL，单写线程（专用 OS 线程 + 通道），读�
 - 路径：socket `$XDG_RUNTIME_DIR/regia/regiad.sock`，数据 `$XDG_STATE_HOME/regia/`，单实例用数据目录下的 flock。
 - `regiad serve`（前台）、`regiad connect`（stdio 桥接，必要时拉起 serve 并等待 socket）。S1 中远端即 `ssh host regiad connect`，hc 只负责托管 `regiad serve`。
 - 桌面客户端找不到 socket 时 spawn `regiad serve` 并 detach（setsid），不做 systemd 依赖；提供可选 systemd user unit 文件。
+
+**实现决定（2026-12-04）**：状态库使用 `$XDG_STATE_HOME/regia/regia.sqlite3`，未设置时回退到 `$HOME/.local/state/regia/regia.sqlite3`。状态目录与 socket 目录分别持有锁，清理残留路径前只接受 socket 文件；`connect` 等待已有或新启动的 daemon，最多等待 10 秒。订阅先注册实时接收器，再读取持久化高水位并补发至该水位，丢弃缓冲中不高于高水位的事件；接收器溢出时报告 lagged，socket 写入长期阻塞时则超时断开。命令在调用 Provider 前持久化预留；崩溃后若结果未知，重试返回 `internal`、`reason=command_outcome_unknown`，不会重复调用。Provider 使用独立进程组，关闭或组长退出时向组发送 SIGTERM，等待 250ms 后发送 SIGKILL，再回收直接子进程；Linux 上用 `waitid(WNOWAIT)` 检测组长退出并避免过早回收。
+
+**审查修复决定（2026-12-04）**：会话表仅保护会话查找，Provider 操作使用 Thread 独立的同步与共享会话句柄；停机可并发取消并强制回收。Provider 接管后的回合终态由其事件流提交，重复终态不终止消费任务。连接读到 EOF 后停止接收新请求并排空已接收响应；Provider 组长退出后的输出排空使用固定总截止。命令仅在副作用结果确实无法确定时保留预留，确定失败保存并重放首次错误。
+
+**第二轮审查修复（2026-12-04）**：Provider 自 spawn 起在适配器中登记进程组，停机同时覆盖初始化中和已建立的会话，并等待回收。每个 Thread 串行协调发送与回合状态：先持久化命令预留，Provider 接受前缓冲事件，接受后在一个事务中写入 UserMessage 和 TurnStarted，再释放事件；明确拒绝不创建回合并保存首次错误。事件屏障依次覆盖 Provider 队列和持久化队列。已接收请求交由独立任务执行，连接断开仅影响响应投递。Unix socket 路径超出系统限制时返回 `socket_path_too_long` 与 ENAMETOOLONG。
+
+**第三轮审查修复（2026-12-04）**：等待 Provider 接受期间的事件缓存同时限制条数与字节数，可注入阈值；溢出时终止 Provider，并按 UserMessage、TurnStarted、`event_buffer_overflow` Error、Failed TurnEnd 的顺序持久化。daemon 统一跟踪已接收命令，停止接收并关闭 Provider 后有界等待任务，为可判定的在途命令保存确定结果，仅真正无法判断者保留 unknown。进程组注册按 PID 与单调令牌共同校验，避免迟到的清理删除新注册。
+
+**第四轮审查修复（2026-12-04）**：停机时有界等待进行中的 Provider 发送回执。只有返回成功或已观察到属于该回合的事件才确认接受；明确拒绝持久化错误且不创建回合，无接受证据时保留结果未知。Provider 会话失效后下一次发送先回收旧会话，再用保存的原生会话 ID 恢复；发送前确定的恢复失败保存首次错误。
 
 ### D8 GPUI 与组件库
 - 依赖单一 crate `gpui-kit` 0.12.x（longbridge，GPUI Kit；含 GPUI、`gpui_kit::component`、`gpui_kit::base`、`gpui_kit::assets`），默认后端 `gpui-pre =0.3.15`（Zed GPUI 快照，由 gpui-kit 锁定）。不单独引入 crates.io `gpui`，也不跟 Zed 仓库 commit。启用 `wayland` 与 `x11`。

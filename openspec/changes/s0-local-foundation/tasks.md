@@ -35,11 +35,11 @@
 
 ## 6. Core 与 daemon
 
-- [ ] 6.1 `regia-core`：存储专用写线程 + 写通道 + 只读连接池（async 调用不阻塞运行时），会话管理、回合状态机、事件总线（先持久化后广播）、权限请求单次决议；验证基于 fake Adapter 的单元测试（含 already_decided、turn_in_progress）
-- [ ] 6.2 `regiad serve`：Unix socket（0700）、单实例 flock、残留 socket 清理、hello 握手、请求分发；验证集成测试启动两个实例时第二个失败
-- [ ] 6.3 事件订阅：游标补发到实时的无缝切换、慢客户端 lagged 断开；验证断线补发与慢客户端集成测试
-- [ ] 6.4 `regiad connect` stdio 桥接与按需拉起；优雅停止（SIGTERM → cancel → interrupted）；验证管道 hello 测试与停止后无残留子进程
-- [ ] 6.5 可选 systemd user unit 与 `docs/daemon.md`；验证 `systemctl --user start` 后 CLI 可连接
+- [x] 6.1 `regia-core`：存储专用写线程 + 写通道 + 只读连接池（async 调用不阻塞运行时），会话管理、回合状态机、事件总线（先持久化后广播）、权限请求单次决议；验证基于 fake Adapter 的单元测试（含 already_decided、turn_in_progress）
+- [x] 6.2 `regiad serve`：Unix socket（0700）、单实例 flock、残留 socket 清理、hello 握手、请求分发；验证集成测试启动两个实例时第二个失败
+- [x] 6.3 事件订阅：游标补发到实时的无缝切换、慢客户端 lagged 断开；验证断线补发与慢客户端集成测试
+- [x] 6.4 `regiad connect` stdio 桥接与按需拉起；优雅停止（SIGTERM → cancel → interrupted）；验证管道 hello 测试与停止后无残留子进程
+- [x] 6.5 可选 systemd user unit 与 `docs/daemon.md`；验证 unit 文件 `systemd-analyze --user verify` 通过（CLI 连接验证留待第 7 组）
 
 ## 7. 调试 CLI 与客户端库
 

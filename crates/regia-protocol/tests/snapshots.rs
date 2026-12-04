@@ -110,7 +110,7 @@ fn payload_snapshots() {
         (
             "native_event",
             EventPayload::NativeEvent {
-                provider: "claude_code".into(),
+                provider: "claude-code".into(),
                 raw: json!({"type": "system", "subtype": "init"}),
             },
         ),
@@ -181,7 +181,7 @@ fn method_param_snapshots() {
         "params__thread_create",
         ThreadCreateParams {
             command_id: command(),
-            provider: "claude_code".into(),
+            provider: "claude-code".into(),
             cwd: "/home/user/project".into(),
             title: Some("demo".into()),
         }
@@ -254,7 +254,7 @@ fn method_param_snapshots() {
         "thread_info",
         ThreadInfo {
             thread_id: thread(),
-            provider: "claude_code".into(),
+            provider: "claude-code".into(),
             cwd: "/home/user/project".into(),
             title: Some("demo".into()),
             status: ThreadStatus::WaitingPermission,
@@ -267,7 +267,7 @@ fn method_param_snapshots() {
     assert_json_snapshot!(
         "provider_info",
         ProviderInfo {
-            id: "claude_code".into(),
+            id: "claude-code".into(),
             available: true,
             version: Some("2.1.335".into()),
             capabilities: vec!["resume".into(), "permissions".into()],

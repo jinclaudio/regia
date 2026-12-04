@@ -166,6 +166,7 @@ fn host_id_is_persisted_once() {
 /// 三个独立的 [`Store`]（各自单写者，模拟多进程/多写线程）同时写同一个文件：
 /// host_seq 全局严格递增且唯一，每个 Thread 的 thread_seq 从 1 连续递增。
 #[test]
+// Scenario: 多会话并发写入
 fn concurrent_writers_assign_unique_continuous_sequences() {
     const WRITERS: usize = 3;
     const PER_WRITER: usize = 200;
@@ -267,6 +268,7 @@ fn empty_batch_is_a_noop() {
 /// 测试在 `append` 返回后直接丢弃 Store（等价于崩溃，没有广播）；
 /// 重新打开后按游标仍能读到该事件。
 #[test]
+// Scenario: 写入后崩溃
 fn event_committed_before_broadcast_is_readable_after_crash() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("regia.db");
@@ -291,6 +293,7 @@ fn event_committed_before_broadcast_is_readable_after_crash() {
 
 /// 规格场景：10,000 条事件的 Thread 中读取第 5,000–5,100 条，只返回 101 条。
 #[test]
+// Scenario: 分页读取
 fn paging_ten_thousand_events_returns_only_the_requested_window() {
     const TOTAL: usize = 10_000;
     const FROM: u64 = 5_000;
@@ -451,6 +454,7 @@ fn failed_command_rolls_back_everything() {
 
 /// 规格场景：诊断查看某回合的原生事件，顺序与接收顺序一致。
 #[test]
+// Scenario: 诊断查看
 fn native_events_are_stored_in_receive_order() {
     let mut store = Store::open_in_memory().unwrap();
     let thread_id = new_thread(&mut store, "claude_code");
@@ -949,6 +953,7 @@ fn cursors_above_sqlite_max_are_empty_pages() {
 ///
 /// 回合状态变为 interrupted，已存事件全部可读，Thread 可以继续发送新消息。
 #[test]
+// Scenario: 强制结束 daemon（模拟崩溃恢复）
 fn crash_recovery_marks_running_turn_interrupted_and_keeps_history() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("regia.db");
@@ -1293,6 +1298,7 @@ fn api_keys_never_reach_the_database() {
 
 /// 打开时注入的秘密集合同时覆盖进程环境变量中的秘密值。
 #[test]
+// Scenario: 环境变量
 fn opened_store_redacts_both_injected_and_env_secrets() {
     const INJECTED: &str = "injected-secret-value-0001";
     let mut store = Store::open_in_memory_with_options(StoreOptions::with_secrets([INJECTED.to_owned()])).unwrap();
@@ -1470,4 +1476,152 @@ fn deleting_thread_cascades_history() {
     assert!(store.turns_for_thread(thread_id).unwrap().is_empty());
     assert!(store.native_events_for_thread(thread_id).unwrap().is_empty());
     assert!(store.events_after(0, 10).unwrap().is_empty());
+}
+
+#[test]
+fn start_turn_with_events_rolls_back_turn_when_event_is_invalid() {
+    let mut store = Store::open_in_memory().unwrap();
+    let thread = new_thread(&mut store, "fake");
+    let turn = TurnId::new();
+    let mut invalid = NewEvent::new(thread, Some(turn), NOW, EventPayload::TurnStarted);
+    invalid.event.native_ref = Some(999);
+    assert!(store.start_turn_with_events(thread, turn, NOW, vec![invalid]).is_err());
+    assert!(store.turn(turn).unwrap().is_none());
+    assert!(store.events_after(0, 10).unwrap().is_empty());
+    assert_eq!(store.thread(thread).unwrap().unwrap().status, ThreadStatus::Idle);
+}
+
+#[test]
+fn provider_event_rolls_back_state_and_native_frame_when_event_is_invalid() {
+    let mut store = Store::open_in_memory().unwrap();
+    let thread = new_thread(&mut store, "fake");
+    let turn = TurnId::new();
+    store.start_turn(thread, turn, NOW).unwrap();
+    let mut end = NewEvent::new(
+        thread,
+        Some(turn),
+        NOW,
+        EventPayload::TurnEnd {
+            outcome: TurnOutcome::Completed,
+            reason: None,
+        },
+    );
+    end.event.native_ref = Some(999);
+    assert!(store.append_provider_event("fake", end, None).is_err());
+    assert_eq!(store.turn(turn).unwrap().unwrap().state, TurnState::Running);
+    let request_id = PermissionRequestId::new();
+    let mut request = NewEvent::new(
+        thread,
+        Some(turn),
+        NOW,
+        EventPayload::PermissionRequest {
+            request_id,
+            tool: "shell".into(),
+            input: json!({}),
+        },
+    );
+    request.event.native_ref = Some(999);
+    assert!(store.append_provider_event("fake", request, None).is_err());
+    assert!(matches!(
+        store.decide_permission(request_id, "allow", NOW),
+        Err(StorageError::PermissionRequestNotFound(_))
+    ));
+    assert_eq!(store.thread(thread).unwrap().unwrap().status, ThreadStatus::Running);
+    assert!(store.events_after(0, 10).unwrap().is_empty());
+    let invalid = NewEvent::new(
+        thread,
+        None,
+        NOW,
+        EventPayload::PermissionRequest {
+            request_id: PermissionRequestId::new(),
+            tool: "shell".into(),
+            input: json!({}),
+        },
+    );
+    let native = NewNativeEvent {
+        thread_id: thread,
+        turn_id: None,
+        provider: "fake".into(),
+        ts_ms: NOW,
+        raw: json!({"frame": 1}),
+    };
+    assert!(store.append_provider_event("fake", invalid, Some(native)).is_err());
+    assert!(store.native_events_for_thread(thread).unwrap().is_empty());
+}
+
+#[test]
+fn permission_resolution_state_and_event_commit_together() {
+    use regia_protocol::event::PermissionDecision;
+    let mut store = Store::open_in_memory().unwrap();
+    let thread = new_thread(&mut store, "fake");
+    let turn = TurnId::new();
+    let request_id = PermissionRequestId::new();
+    store.start_turn(thread, turn, NOW).unwrap();
+    let request = NewEvent::new(
+        thread,
+        Some(turn),
+        NOW,
+        EventPayload::PermissionRequest {
+            request_id,
+            tool: "shell".into(),
+            input: json!({}),
+        },
+    );
+    store.append_provider_event("fake", request, None).unwrap();
+    assert_eq!(
+        store.thread(thread).unwrap().unwrap().status,
+        ThreadStatus::WaitingPermission
+    );
+    let mut resolution = NewEvent::new(
+        thread,
+        Some(turn),
+        NOW,
+        EventPayload::PermissionResolved {
+            request_id,
+            decision: PermissionDecision::Allow,
+        },
+    );
+    resolution.event.native_ref = Some(999);
+    assert!(store.append_provider_event("fake", resolution.clone(), None).is_err());
+    assert!(store.permission_decision(request_id).unwrap().is_none());
+    assert_eq!(
+        store.thread(thread).unwrap().unwrap().status,
+        ThreadStatus::WaitingPermission
+    );
+    resolution.event.native_ref = None;
+    store.append_provider_event("fake", resolution, None).unwrap();
+    assert_eq!(store.permission_decision(request_id).unwrap().as_deref(), Some("allow"));
+    assert_eq!(store.thread(thread).unwrap().unwrap().status, ThreadStatus::Running);
+}
+
+#[test]
+fn overflow_error_and_failed_turn_end_commit_atomically() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("atomic.db");
+    let mut store = Store::open(&path).unwrap();
+    let thread = new_thread(&mut store, "fake");
+    let turn = TurnId::new();
+    store.start_turn(thread, turn, NOW).unwrap();
+    let side = Connection::open(&path).unwrap();
+    side.execute_batch("CREATE TRIGGER fail_turn_end BEFORE INSERT ON events WHEN NEW.kind = 'turn_end' BEGIN SELECT RAISE(ABORT, 'simulated failure'); END;").unwrap();
+    assert!(
+        store
+            .fail_turn_with_error(thread, turn, NOW + 1, "event_buffer_overflow")
+            .is_err()
+    );
+    assert_eq!(store.turn(turn).unwrap().unwrap().state, TurnState::Running);
+    assert!(store.thread_events(thread, 1, 10).unwrap().events.is_empty());
+    side.execute_batch("DROP TRIGGER fail_turn_end;").unwrap();
+    let events = store
+        .fail_turn_with_error(thread, turn, NOW + 2, "event_buffer_overflow")
+        .unwrap();
+    assert!(matches!(&events[0].event.payload, EventPayload::Error { code, .. } if code == "event_buffer_overflow"));
+    assert!(matches!(
+        &events[1].event.payload,
+        EventPayload::TurnEnd {
+            outcome: TurnOutcome::Failed,
+            ..
+        }
+    ));
+    assert_eq!(store.turn(turn).unwrap().unwrap().state, TurnState::Failed);
 }

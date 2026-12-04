@@ -62,9 +62,6 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot, watch};
 
-/// 退出时等待子进程收尾的上限：超过后直接放弃等待（`kill_on_drop` 兜底）。
-const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
-
 /// 等待 stdin 写入回执的上限：泵任务卡住时不能无限挂起调用方。
 const WRITE_ACK_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -89,6 +86,7 @@ pub struct ClaudeAdapter {
     probe_timeout: Duration,
     /// 回合 `result` 已到、interrupt 回执仍未到的上限（默认 [`INTERRUPT_RECEIPT_TIMEOUT`]）。
     receipt_timeout: Duration,
+    processes: Arc<crate::process::ProcessRegistry>,
 }
 
 impl Default for ClaudeAdapter {
@@ -106,6 +104,7 @@ impl ClaudeAdapter {
             permission_channel: true,
             probe_timeout: Duration::from_secs(20),
             receipt_timeout: INTERRUPT_RECEIPT_TIMEOUT,
+            processes: Arc::default(),
         }
     }
 
@@ -184,6 +183,8 @@ impl ClaudeAdapter {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        #[cfg(unix)]
+        command.process_group(0);
         command
     }
 
@@ -194,59 +195,89 @@ impl ClaudeAdapter {
                 ctx.cwd.display()
             )));
         }
-        let mut command = self.command(&ctx);
-        let mut child = command
-            .spawn()
-            .map_err(|error| ProviderError::unavailable(format!("cannot start claude: {error}")))?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| ProviderError::internal("claude stdin is not piped"))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| ProviderError::internal("claude stdout is not piped"))?;
-        let stderr = child.stderr.take();
+        self.processes.spawn(|registration_token| {
+            let mut command = self.command(&ctx);
+            let mut child = command
+                .spawn()
+                .map_err(|error| ProviderError::unavailable(format!("cannot start claude: {error}")))?;
+            let pgid = child
+                .id()
+                .ok_or_else(|| ProviderError::internal("claude child has no pid"))?;
+            let stdin = child
+                .stdin
+                .take()
+                .ok_or_else(|| ProviderError::internal("claude stdin is not piped"))?;
+            let stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| ProviderError::internal("claude stdout is not piped"))?;
+            let stderr = child.stderr.take();
 
-        let (channel, stream) = EventChannel::pair();
-        let control = stream.control();
-        let (writer_tx, writer_rx) = mpsc::unbounded_channel::<WriterItem>();
-        let (done_tx, done_rx) = watch::channel(false);
-        let (seq_tx, seq_rx) = watch::channel(0u64);
-        let translator = match &ctx.resume {
-            Some(id) => Translator::resumed(id.clone()),
-            None => Translator::new(),
-        };
-        let shared = Arc::new(Mutex::new(DriverState {
-            translator,
-            capabilities: self.session_capabilities(),
-            stopped: false,
-            unwind_deadline: None,
-            receipt_timeout: self.receipt_timeout,
-        }));
+            let (channel, stream) = EventChannel::pair();
+            let control = stream.control();
+            let (writer_tx, writer_rx) = mpsc::unbounded_channel::<WriterItem>();
+            let (done_tx, done_rx) = watch::channel(false);
+            let group = Arc::new(crate::process::ProcessGroup::new(pgid));
+            let (seq_tx, seq_rx) = watch::channel(0u64);
+            let translator = match &ctx.resume {
+                Some(id) => Translator::resumed(id.clone()),
+                None => Translator::new(),
+            };
+            let shared = Arc::new(Mutex::new(DriverState {
+                translator,
+                capabilities: self.session_capabilities(),
+                stopped: false,
+                unwind_deadline: None,
+                receipt_timeout: self.receipt_timeout,
+            }));
 
-        let pump = tokio::spawn(pump_loop(stdin, writer_rx, channel, control.clone(), done_rx));
-        let reader = tokio::spawn(read_loop(ReaderHandles {
-            stdout: BufReader::new(stdout),
-            stderr,
-            child,
-            shared: shared.clone(),
-            control: control.clone(),
-            writer: writer_tx.clone(),
-            done: done_tx,
-            state_seq: seq_tx.clone(),
-        }));
+            let pump = tokio::spawn(pump_loop(stdin, writer_rx, channel, control.clone(), done_rx.clone()));
+            let reader = tokio::spawn(read_loop(ReaderHandles {
+                stdout: BufReader::new(stdout),
+                stderr,
+                child,
+                pgid,
+                group: group.clone(),
+                shared: shared.clone(),
+                control: control.clone(),
+                writer: writer_tx.clone(),
+                done: done_tx,
+                state_seq: seq_tx.clone(),
+                registry: Arc::downgrade(&self.processes),
+                registration_token,
+            }));
 
-        let driver = Arc::new(ClaudeSession {
-            shared,
-            control: control.clone(),
-            worker: Mutex::new(Some(reader)),
-            writer: Mutex::new(Some(pump)),
-            writer_tx,
-            state_seq: seq_rx,
-            program: self.program.clone(),
-        });
-        Ok(Session::new(driver, stream.with_provider(PROVIDER_ID), ctx.cwd))
+            let driver = Arc::new(ClaudeSession {
+                shared,
+                group: group.clone(),
+                reaped: done_rx.clone(),
+                control: control.clone(),
+                worker: Mutex::new(Some(reader)),
+                writer: Mutex::new(Some(pump)),
+                writer_tx,
+                state_seq: seq_rx,
+                program: self.program.clone(),
+            });
+            let cleanup_group = group.clone();
+            let cleanup_done = done_rx.clone();
+            let cleanup = Arc::new(move || {
+                let group = cleanup_group.clone();
+                let mut done = cleanup_done.clone();
+                Box::pin(async move {
+                    let _ = group.kill();
+                    while !*done.borrow_and_update() {
+                        if done.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                }) as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+            });
+            Ok((
+                pgid,
+                cleanup,
+                Session::new(driver, stream.with_provider(PROVIDER_ID), ctx.cwd),
+            ))
+        })
     }
 }
 
@@ -269,6 +300,10 @@ impl ProviderAdapter for ClaudeAdapter {
             return Err(crate::adapter::missing_resume_id());
         }
         self.open(ctx).await
+    }
+
+    async fn shutdown(&self) {
+        self.processes.shutdown().await;
     }
 
     async fn probe(&self) -> Result<Option<String>, ProviderError> {
@@ -422,24 +457,32 @@ struct ReaderHandles {
     stdout: BufReader<tokio::process::ChildStdout>,
     stderr: Option<tokio::process::ChildStderr>,
     child: Child,
+    pgid: u32,
+    group: Arc<crate::process::ProcessGroup>,
     shared: Arc<Mutex<DriverState>>,
     control: StreamControl,
     writer: mpsc::UnboundedSender<WriterItem>,
     done: watch::Sender<bool>,
     state_seq: watch::Sender<u64>,
+    registry: std::sync::Weak<crate::process::ProcessRegistry>,
+    registration_token: u64,
 }
 
 /// 读任务：解析每一帧并分发翻译结果，进程结束时补发回合终点。
-async fn read_loop(handles: ReaderHandles) {
+async fn read_loop(handles: ReaderHandles) -> Result<(), ProviderError> {
     let ReaderHandles {
         stdout,
         stderr,
         mut child,
+        pgid,
+        group,
         shared,
         control,
         writer,
         done,
         state_seq,
+        registry,
+        registration_token,
     } = handles;
     let mut lines = stdout.lines();
     // 回执超时：需要状态变化时被唤醒，因此订阅状态序号。
@@ -474,6 +517,20 @@ async fn read_loop(handles: ReaderHandles) {
                 break;
             }
             () = control.close_requested() => break,
+            result = crate::process::leader_exited(pgid) => {
+                if result.is_err() { break; }
+                // Drain buffered frames, but never let a descendant keep the pipe alive indefinitely.
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                while let Ok(Ok(Some(line))) = tokio::time::timeout_at(
+                    deadline.min(tokio::time::Instant::now() + Duration::from_millis(50)),
+                    lines.next_line(),
+                ).await {
+                    if tokio::time::Instant::now() >= deadline { break; }
+                    dispatch_line(&line, &shared, &writer);
+                    state_seq.send_modify(|seq| *seq += 1);
+                }
+                break;
+            }
         }
     }
 
@@ -482,11 +539,8 @@ async fn read_loop(handles: ReaderHandles) {
     }
 
     // 收尾：先补发回合终点，再标记停止，最后通知泵任务释放发送端。
-    let _ = child.start_kill();
-    let exit = match tokio::time::timeout(SHUTDOWN_GRACE, child.wait()).await {
-        Ok(Ok(status)) => status.code(),
-        _ => None,
-    };
+    let result = crate::process::terminate(&mut child, pgid, &group).await;
+    let exit = result.as_ref().ok().and_then(std::process::ExitStatus::code);
     let outputs = {
         let mut state = shared.lock().expect("claude state poisoned");
         state.stopped = true;
@@ -495,7 +549,13 @@ async fn read_loop(handles: ReaderHandles) {
     enqueue(&writer, outputs);
     // 唤醒正在等待取消确认的调用方。
     state_seq.send_modify(|seq| *seq += 1);
-    let _ = done.send(true);
+    if result.is_ok() {
+        let _ = done.send(true);
+    }
+    if let Some(registry) = registry.upgrade() {
+        registry.remove(pgid, registration_token);
+    }
+    result.map(|_| ())
 }
 
 /// 解析一行，交给翻译层，并把产物入队。
@@ -578,9 +638,11 @@ fn enqueue(writer: &mpsc::UnboundedSender<WriterItem>, outputs: Vec<Output>) {
 /// 会话驱动：回合登记、取消确认与终态提交都在同一把锁内完成。
 #[derive(Debug)]
 struct ClaudeSession {
+    group: Arc<crate::process::ProcessGroup>,
+    reaped: watch::Receiver<bool>,
     shared: Arc<Mutex<DriverState>>,
     control: StreamControl,
-    worker: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    worker: Mutex<Option<tokio::task::JoinHandle<Result<(), ProviderError>>>>,
     writer: Mutex<Option<tokio::task::JoinHandle<()>>>,
     writer_tx: mpsc::UnboundedSender<WriterItem>,
     /// 状态序号：每次读任务处理完一帧或收尾后递增，用于唤醒取消等待。
@@ -673,8 +735,9 @@ impl SessionDriver for ClaudeSession {
                 }
             }
         };
-        // 写入失败：保留登记，由统一收尾给该回合发 `Error` + `TurnEnd{Failed}`。
-        self.await_write(ack).await
+        // 入队后由事件流负责报告写入错误及终态。
+        let _ = self.await_write(ack).await;
+        Ok(())
     }
 
     async fn cancel(&self, turn_id: Option<TurnId>) -> Result<(), ProviderError> {
@@ -780,17 +843,32 @@ impl SessionDriver for ClaudeSession {
         self.await_write(ack).await
     }
 
+    async fn force_terminate(&self) -> Result<(), ProviderError> {
+        self.group.kill()?;
+        self.control.request_close();
+        let mut reaped = self.reaped.clone();
+        reaped
+            .wait_for(|done| *done)
+            .await
+            .map_err(|_| ProviderError::internal("claude reader stopped before reaping"))?;
+        Ok(())
+    }
+
     async fn close(&self) -> Result<(), ProviderError> {
         self.control.request_close();
         let worker = self.worker.lock().expect("claude worker poisoned").take();
-        if let Some(worker) = worker {
-            let _ = worker.await;
-        }
+        let worker_result = if let Some(worker) = worker {
+            worker
+                .await
+                .map_err(|error| ProviderError::internal(format!("claude reader failed: {error}")))?
+        } else {
+            Ok(())
+        };
         let writer = self.writer.lock().expect("claude writer poisoned").take();
         if let Some(writer) = writer {
             let _ = writer.await;
         }
-        Ok(())
+        worker_result
     }
 }
 

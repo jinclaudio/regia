@@ -1,0 +1,9 @@
+[Unit]
+Description=Regia host daemon
+
+[Service]
+ExecStart=%h/.local/bin/regiad serve
+Restart=on-failure
+
+[Install]
+WantedBy=default.target

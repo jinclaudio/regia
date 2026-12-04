@@ -386,6 +386,27 @@ mod regressions {
             .expect("start session")
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn oversized_native_frame_before_start_response_reports_overflow() {
+        let (_temp, case) = with_cwd(
+            "native-frame-overflow",
+            json!({"turns": [{"match": "hello", "before_start_response": [
+                {"delta": "x".repeat(16_384)}
+            ]}]}),
+        );
+        let adapter = case.adapter();
+        let mut session = start(&adapter, &case.cwd()).await;
+        let stream = session.take_stream().expect("stream");
+        stream.set_limits(128, 4096);
+        let mut overflow = stream.overflow_receiver();
+        let send = session.send(TurnId::new(), TurnInput::new("hello"));
+        let _ = tokio::time::timeout(WAIT, send).await.expect("start must not hang");
+        tokio::time::timeout(WAIT, overflow.wait_for(Option::is_some))
+            .await
+            .expect("native overflow must be reported")
+            .expect("overflow channel open");
+    }
+
     /// #6：`turn/start` 响应之前到达的旧回合帧（恢复后服务端补发）不得卡住队列。
     ///
     /// 脚本先发出**上一条已结束回合**的 `thread/tokenUsage/updated`，再发 `turn/start` 的
@@ -1291,7 +1312,7 @@ mod regressions {
         );
         let adapter = case.adapter();
         let requested = regia_protocol::ids::NativeSessionId("thread-requested".to_owned());
-        let mut session = adapter
+        let session = adapter
             .resume_session(SessionContext::new(case.cwd()).resume_from(requested.clone()))
             .await
             .expect("resume");
@@ -1310,7 +1331,7 @@ mod regressions {
         // 被请求的 id 已释放：另起一个会话（服务端返回它）不会撞上租约。
         session.close().await.expect("close");
         drop(session);
-        let mut reuse = adapter
+        let reuse = adapter
             .resume_session(SessionContext::new(case.cwd()).resume_from(requested))
             .await
             .expect("the requested id must be released once the session ends");
@@ -2131,4 +2152,357 @@ async fn the_contract_rejects_a_forged_steer_marker() {
         failure.check, "steering_delivered",
         "the failure must name the delivery check, got {failure}"
     );
+}
+
+#[cfg(target_os = "linux")]
+#[path = "support/process_tree.rs"]
+mod process_tree;
+
+// Scenario: 关闭时终止并回收 Provider 进程组。
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn close_terminates_term_ignoring_descendant() {
+    use regia_providers::SessionContext;
+    let (_temp, case) = with_cwd("process-group", json!({"turns":[]}));
+    let pids = case.dir.join("pids");
+    let _pid_guard = process_tree::PidFileGuard(pids.clone());
+    let adapter = CodexAdapter::with_config(CodexConfig {
+        program: "python3".into(),
+        args: vec![
+            process_tree::wrapper().display().to_string(),
+            pids.display().to_string(),
+            scripted_cli().display().to_string(),
+            "--script".into(),
+            case.script.display().to_string(),
+        ],
+        ..CodexConfig::default()
+    });
+    let session = tokio::time::timeout(WAIT, adapter.start_session(SessionContext::new(case.cwd())))
+        .await
+        .unwrap()
+        .unwrap();
+    let (parent, descendant) = process_tree::read_pids(&pids);
+    let _guard = process_tree::TreeGuard(parent, descendant);
+    tokio::time::timeout(WAIT, session.close()).await.unwrap().unwrap();
+    process_tree::assert_stopped_and_reaped(parent, descendant).await;
+}
+
+// Scenario: leader 崩溃且孙进程持有 stdout 时仍须终止进程组。
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn crashed_leader_with_inherited_stdout_still_kills_descendant() {
+    use regia_protocol::event::{EventPayload, TurnOutcome};
+    use regia_protocol::ids::TurnId;
+    use regia_providers::{SessionContext, TurnInput};
+    let (_temp, case) = with_cwd(
+        "process-group-crash",
+        json!({"turns":[{"match":"crash","frames":[{"delta":"before-crash"},{"crash":7}]}]}),
+    );
+    let pids = case.dir.join("pids");
+    let _pid_guard = process_tree::PidFileGuard(pids.clone());
+    let adapter = CodexAdapter::with_config(CodexConfig {
+        program: "python3".into(),
+        args: vec![
+            process_tree::wrapper().display().to_string(),
+            pids.display().to_string(),
+            scripted_cli().display().to_string(),
+            "--script".into(),
+            case.script.display().to_string(),
+        ],
+        ..CodexConfig::default()
+    });
+    let ctx = SessionContext::new(case.cwd()).with_env("REGIA_TREE_INHERIT_STDOUT", "1");
+    let mut session = tokio::time::timeout(WAIT, adapter.start_session(ctx))
+        .await
+        .unwrap()
+        .unwrap();
+    let (parent, descendant) = process_tree::read_pids(&pids);
+    let _guard = process_tree::TreeGuard(parent, descendant);
+    let mut stream = session.take_stream().unwrap();
+    session.send(TurnId::new(), TurnInput::new("crash")).await.unwrap();
+    let mut saw_text = false;
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(8), stream.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match event.payload() {
+            EventPayload::TextDelta { text } if text == "before-crash" => saw_text = true,
+            EventPayload::TurnEnd {
+                outcome: TurnOutcome::Failed,
+                ..
+            } => break,
+            _ => {}
+        }
+    }
+    assert!(saw_text);
+    tokio::time::timeout(WAIT, session.close()).await.unwrap().unwrap();
+    process_tree::assert_stopped_and_reaped(parent, descendant).await;
+}
+
+// Scenario: continuous descendant output cannot extend the drain deadline.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn chattering_descendant_cannot_extend_drain_deadline() {
+    use regia_protocol::event::{EventPayload, TurnOutcome};
+    use regia_protocol::ids::TurnId;
+    use regia_providers::{SessionContext, TurnInput};
+    let (_temp, case) = with_cwd(
+        "process-group-crash",
+        json!({"turns":[{"match":"crash","frames":[{"delta":"before-crash"},{"crash":7}]}]}),
+    );
+    let pids = case.dir.join("pids");
+    let _pid_guard = process_tree::PidFileGuard(pids.clone());
+    let adapter = CodexAdapter::with_config(CodexConfig {
+        program: "python3".into(),
+        args: vec![
+            process_tree::wrapper().display().to_string(),
+            pids.display().to_string(),
+            scripted_cli().display().to_string(),
+            "--script".into(),
+            case.script.display().to_string(),
+        ],
+        ..CodexConfig::default()
+    });
+    let ctx = SessionContext::new(case.cwd())
+        .with_env("REGIA_TREE_INHERIT_STDOUT", "1")
+        .with_env("REGIA_TREE_CHATTER", "1");
+    let mut session = tokio::time::timeout(WAIT, adapter.start_session(ctx))
+        .await
+        .unwrap()
+        .unwrap();
+    let (parent, descendant) = process_tree::read_pids(&pids);
+    let _guard = process_tree::TreeGuard(parent, descendant);
+    let mut stream = session.take_stream().unwrap();
+    session.send(TurnId::new(), TurnInput::new("crash")).await.unwrap();
+    let mut saw_text = false;
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(8), stream.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match event.payload() {
+            EventPayload::TextDelta { text } if text == "before-crash" => saw_text = true,
+            EventPayload::TurnEnd {
+                outcome: TurnOutcome::Failed,
+                ..
+            } => break,
+            _ => {}
+        }
+    }
+    assert!(saw_text);
+    tokio::time::timeout(WAIT, session.close()).await.unwrap().unwrap();
+    process_tree::assert_stopped_and_reaped(parent, descendant).await;
+}
+
+#[tokio::test]
+async fn start_rpc_error_finishes_once_and_session_accepts_next_turn() {
+    use regia_protocol::event::{EventPayload, TurnOutcome};
+    use regia_protocol::ids::TurnId;
+    use regia_providers::{SessionContext, TurnInput};
+    let (_temp, case) = with_cwd(
+        "start-rpc-error-reuse",
+        json!({"turns":[
+            {"match":"first", "start_error":true},
+            {"match":"second", "frames":[{"delta":"ok"}]}
+        ]}),
+    );
+    let mut session = case
+        .adapter()
+        .start_session(SessionContext::new(case.cwd()))
+        .await
+        .unwrap();
+    let mut stream = session.take_stream().unwrap();
+    let first = TurnId::new();
+    session.send(first, TurnInput::new("first")).await.unwrap();
+    loop {
+        let event = tokio::time::timeout(WAIT, stream.recv()).await.unwrap().unwrap();
+        if matches!(
+            event.payload(),
+            EventPayload::TurnEnd {
+                outcome: TurnOutcome::Failed,
+                ..
+            }
+        ) {
+            break;
+        }
+    }
+    let second = TurnId::new();
+    session.send(second, TurnInput::new("second")).await.unwrap();
+    loop {
+        let event = tokio::time::timeout(WAIT, stream.recv()).await.unwrap().unwrap();
+        if matches!(
+            event.payload(),
+            EventPayload::TurnEnd {
+                outcome: TurnOutcome::Completed,
+                ..
+            }
+        ) {
+            break;
+        }
+    }
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn explicit_start_rejection_does_not_emit_terminal_and_slot_is_reusable() {
+    use regia_protocol::event::EventPayload;
+    use regia_protocol::ids::TurnId;
+    use regia_providers::{SessionContext, TurnInput};
+    // The review observed this message; -32000 is a simulated code, not a live capture.
+    let (_temp, case) = with_cwd(
+        "start-explicit-rejection-reuse",
+        json!({"turns":[
+            {"match":"first", "start_error":{"code":-32000,"message":"turn already in progress"}},
+            {"match":"second", "frames":[{"delta":"ok"}]}
+        ]}),
+    );
+    let mut session = case
+        .adapter()
+        .start_session(SessionContext::new(case.cwd()))
+        .await
+        .unwrap();
+    let mut stream = session.take_stream().unwrap();
+    let first = TurnId::new();
+    assert!(matches!(
+        session.send(first, TurnInput::new("first")).await,
+        Err(regia_providers::ProviderError::TurnInProgressUnknown)
+    ));
+    let second = TurnId::new();
+    session.send(second, TurnInput::new("second")).await.unwrap();
+    loop {
+        let event = tokio::time::timeout(WAIT, stream.recv()).await.unwrap().unwrap();
+        assert_ne!(event.turn_id, Some(first));
+        if matches!(event.payload(), EventPayload::TurnEnd { .. }) {
+            break;
+        }
+    }
+    session.close().await.unwrap();
+}
+
+// Scenario: force termination may race a graceful close.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn force_terminate_races_close_and_reaps_descendant() {
+    use regia_providers::SessionContext;
+    let (_temp, case) = with_cwd("process-group", json!({"turns":[]}));
+    let pids = case.dir.join("pids");
+    let _pid_guard = process_tree::PidFileGuard(pids.clone());
+    let adapter = CodexAdapter::with_config(CodexConfig {
+        program: "python3".into(),
+        args: vec![
+            process_tree::wrapper().display().to_string(),
+            pids.display().to_string(),
+            scripted_cli().display().to_string(),
+            "--script".into(),
+            case.script.display().to_string(),
+        ],
+        ..CodexConfig::default()
+    });
+    let session = tokio::time::timeout(WAIT, adapter.start_session(SessionContext::new(case.cwd())))
+        .await
+        .unwrap()
+        .unwrap();
+    let (parent, descendant) = process_tree::read_pids(&pids);
+    let _guard = process_tree::TreeGuard(parent, descendant);
+    let (closed, forced) =
+        tokio::time::timeout(WAIT, async { tokio::join!(session.close(), session.force_terminate()) })
+            .await
+            .unwrap();
+    closed.unwrap();
+    forced.unwrap();
+    process_tree::assert_stopped_and_reaped(parent, descendant).await;
+}
+
+#[tokio::test]
+async fn duplicate_historical_native_id_is_rejected_without_turn_events() {
+    use regia_protocol::event::EventPayload;
+    use regia_protocol::ids::TurnId;
+    use regia_providers::{ProviderError, SessionContext, TurnInput};
+    let (_temp, case) = with_cwd(
+        "duplicate-native-id",
+        json!({"turns":[
+            {"match":"first", "turnId":"same", "frames":[{"delta":"first"}]},
+            {"match":"duplicate", "turnId":"same", "frames":[{"delta":"stale"}]},
+            {"match":"third", "turnId":"fresh", "frames":[{"delta":"fresh"}]}
+        ]}),
+    );
+    let mut session = case
+        .adapter()
+        .start_session(SessionContext::new(case.cwd()))
+        .await
+        .unwrap();
+    let mut stream = session.take_stream().unwrap();
+    let first = TurnId::new();
+    session.send(first, TurnInput::new("first")).await.unwrap();
+    loop {
+        let event = tokio::time::timeout(WAIT, stream.recv()).await.unwrap().unwrap();
+        if matches!(event.payload(), EventPayload::TurnEnd { .. }) {
+            break;
+        }
+    }
+    let duplicate = TurnId::new();
+    assert!(matches!(
+        session.send(duplicate, TurnInput::new("duplicate")).await,
+        Err(ProviderError::TurnInProgressUnknown)
+    ));
+    let third = TurnId::new();
+    session.send(third, TurnInput::new("third")).await.unwrap();
+    loop {
+        let event = tokio::time::timeout(WAIT, stream.recv()).await.unwrap().unwrap();
+        assert_ne!(event.turn_id, Some(duplicate));
+        if let EventPayload::TextDelta { text } = event.payload() {
+            assert_ne!(text, "stale");
+        }
+        if event.turn_id == Some(third) && matches!(event.payload(), EventPayload::TurnEnd { .. }) {
+            break;
+        }
+    }
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn resumed_session_rejects_ids_returned_in_history() {
+    use regia_protocol::event::EventPayload;
+    use regia_protocol::ids::{NativeSessionId, TurnId};
+    use regia_providers::{ProviderError, SessionContext, TurnInput};
+    let (_temp, case) = with_cwd(
+        "resume-history",
+        json!({
+            "resumeTurns":[{"id":"old-native"}],
+            "turns":[
+                {"match":"duplicate", "turnId":"old-native", "frames":[{"delta":"stale"}]},
+                {"match":"fresh", "turnId":"new-native", "frames":[{"delta":"fresh"}]}
+            ]
+        }),
+    );
+    let mut session = case
+        .adapter()
+        .resume_session(SessionContext::new(case.cwd()).resume_from(NativeSessionId("thread-scripted".into())))
+        .await
+        .unwrap();
+    let mut stream = session.take_stream().unwrap();
+    let duplicate = TurnId::new();
+    assert!(matches!(
+        session.send(duplicate, TurnInput::new("duplicate")).await,
+        Err(ProviderError::TurnInProgressUnknown)
+    ));
+    let fresh = TurnId::new();
+    session.send(fresh, TurnInput::new("fresh")).await.unwrap();
+    loop {
+        let event = tokio::time::timeout(WAIT, stream.recv()).await.unwrap().unwrap();
+        assert_ne!(event.turn_id, Some(duplicate));
+        if let EventPayload::TextDelta { text } = event.payload() {
+            assert_ne!(text, "stale");
+        }
+        if event.turn_id == Some(fresh) && matches!(event.payload(), EventPayload::TurnEnd { .. }) {
+            break;
+        }
+    }
+    assert!(
+        case.sent()
+            .iter()
+            .any(|frame| frame["method"] == "thread/resume" && frame["params"]["excludeTurns"] == false)
+    );
+    session.close().await.unwrap();
 }

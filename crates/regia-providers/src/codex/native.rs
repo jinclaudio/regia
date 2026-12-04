@@ -74,6 +74,85 @@ impl CodexIncoming {
     }
 }
 
+/// A reservation follows a frame through the native queue and the pump buffer.
+#[derive(Debug)]
+pub(crate) struct QueuedFrame {
+    frame: CodexIncoming,
+    reservation: Option<FrameReservation>,
+}
+
+impl QueuedFrame {
+    fn terminal(frame: CodexIncoming) -> Self {
+        Self {
+            frame,
+            reservation: None,
+        }
+    }
+
+    pub(crate) fn into_frame(self) -> CodexIncoming {
+        let Self { frame, reservation } = self;
+        drop(reservation);
+        frame
+    }
+}
+
+impl std::ops::Deref for QueuedFrame {
+    type Target = CodexIncoming;
+    fn deref(&self) -> &Self::Target {
+        &self.frame
+    }
+}
+
+#[derive(Debug, Default)]
+struct FrameBudgetState {
+    items: usize,
+    bytes: usize,
+    channel: Option<crate::stream::EventChannel>,
+    overflowed: bool,
+}
+
+#[derive(Debug)]
+struct FrameReservation {
+    state: Arc<std::sync::Mutex<FrameBudgetState>>,
+    bytes: usize,
+}
+
+impl Drop for FrameReservation {
+    fn drop(&mut self) {
+        let mut state = self.state.lock().expect("frame budget poisoned");
+        state.items -= 1;
+        state.bytes -= self.bytes;
+    }
+}
+
+fn reserve_frame(
+    state: &Arc<std::sync::Mutex<FrameBudgetState>>,
+    frame: CodexIncoming,
+    bytes: usize,
+) -> Option<QueuedFrame> {
+    let mut budget = state.lock().expect("frame budget poisoned");
+    let (items, max_bytes) = budget
+        .channel
+        .as_ref()
+        .map_or((4096, 16 * 1024 * 1024), |channel| channel.limits());
+    if budget.items >= items || budget.bytes.saturating_add(bytes) > max_bytes {
+        if let Some(channel) = &budget.channel {
+            channel.report_overflow(None);
+        }
+        return None;
+    }
+    budget.items += 1;
+    budget.bytes += bytes;
+    drop(budget);
+    Some(QueuedFrame {
+        frame,
+        reservation: Some(FrameReservation {
+            state: state.clone(),
+            bytes,
+        }),
+    })
+}
+
 /// JSON-RPC 错误（响应里的 `error` 对象）。
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct RpcError {
@@ -123,18 +202,19 @@ enum WriteItem {
 /// 与一个 `codex app-server` 子进程的连接。
 pub(crate) struct Connection {
     writer: mpsc::UnboundedSender<WriteItem>,
+    budget: Arc<std::sync::Mutex<FrameBudgetState>>,
     child: Mutex<Option<Child>>,
     next_id: AtomicI64,
     /// 写入失败或子进程退出后的原因（诊断用；收尾由入站队列的终态驱动）。
     failure: Arc<std::sync::Mutex<Option<String>>>,
     pid: u32,
+    group: crate::process::ProcessGroup,
+    registry: std::sync::Weak<crate::process::ProcessRegistry>,
+    registration_token: u64,
 }
 
 /// 全局进程内编号，仅用于诊断日志区分多个连接。
 static NEXT_CONNECTION: AtomicU64 = AtomicU64::new(1);
-
-/// 关闭时等待子进程自行退出的上限。
-const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 
 impl std::fmt::Debug for Connection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -157,7 +237,9 @@ impl Connection {
         cwd: &std::path::Path,
         env: &[(String, String)],
         write_timeout: Duration,
-    ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<CodexIncoming>), ProviderError> {
+        registry: std::sync::Weak<crate::process::ProcessRegistry>,
+        registration_token: u64,
+    ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<QueuedFrame>), ProviderError> {
         let mut command = Command::new(program);
         command
             .args(args)
@@ -167,6 +249,8 @@ impl Connection {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        #[cfg(unix)]
+        command.process_group(0);
         for (key, value) in env {
             command.env(key, value);
         }
@@ -187,6 +271,7 @@ impl Connection {
         });
 
         let (tx, rx) = mpsc::unbounded_channel();
+        let budget = Arc::new(std::sync::Mutex::new(FrameBudgetState::default()));
         let connection_id = NEXT_CONNECTION.fetch_add(1, Ordering::Relaxed);
         let failure = Arc::new(std::sync::Mutex::new(None::<String>));
         // stdout 已结束：写入任务不再追加 `Broken`，保证 `Closed` 是队尾。
@@ -220,7 +305,8 @@ impl Connection {
                                 // 管道已坏：不再接受新帧，并把失败作为队尾事件投递。
                                 stdin = None;
                                 if !writer_stdout_closed.load(Ordering::Acquire) {
-                                    let _ = writer_queue.send(CodexIncoming::Broken { reason: message });
+                                    let _ = writer_queue
+                                        .send(QueuedFrame::terminal(CodexIncoming::Broken { reason: message }));
                                 }
                                 break;
                             }
@@ -236,23 +322,50 @@ impl Connection {
         let reader_tx = tx;
         let reader_failure = failure.clone();
         let reader_stdout_closed = stdout_closed;
+        let reader_budget = budget.clone();
         tokio::spawn(async move {
-            read_loop(stdout, reader_tx.clone()).await;
+            read_loop(stdout, reader_tx.clone(), pid, reader_budget).await;
             reader_stdout_closed.store(true, Ordering::Release);
             if let Ok(mut slot) = reader_failure.lock() {
                 slot.get_or_insert(format!("codex app-server (connection {connection_id}) exited"));
             }
-            let _ = reader_tx.send(CodexIncoming::Closed);
+            let _ = reader_tx.send(QueuedFrame::terminal(CodexIncoming::Closed));
         });
 
         let connection = Arc::new(Self {
             writer: write_tx,
+            budget,
             child: Mutex::new(Some(child)),
             next_id: AtomicI64::new(1),
             failure,
             pid,
+            group: crate::process::ProcessGroup::new(pid),
+            registry,
+            registration_token,
         });
         Ok((connection, rx))
+    }
+
+    pub(crate) fn attach_channel(&self, channel: crate::stream::EventChannel) {
+        let mut budget = self.budget.lock().expect("frame budget poisoned");
+        if budget.overflowed {
+            channel.report_overflow(None);
+        }
+        budget.channel = Some(channel);
+    }
+
+    pub(crate) fn detach_channel(&self) {
+        self.budget.lock().expect("frame budget poisoned").channel = None;
+    }
+
+    pub(crate) fn check_budget(&self, limits: (usize, usize)) {
+        let mut budget = self.budget.lock().expect("frame budget poisoned");
+        if budget.items > limits.0 || budget.bytes > limits.1 {
+            budget.overflowed = true;
+            if let Some(channel) = &budget.channel {
+                channel.report_overflow(None);
+            }
+        }
     }
 
     /// 子进程 pid（诊断用）。
@@ -310,29 +423,32 @@ impl Connection {
 
     /// 终止子进程并等待其退出。幂等，等待有上限（超时强杀）。
     pub(crate) async fn shutdown(&self) {
+        let _ = self.reap(false).await;
+    }
+
+    /// Wait for actual reaping. Concurrent callers serialize on the same child.
+    pub(crate) async fn reap(&self, _force: bool) -> Result<(), ProviderError> {
         let _ = self.writer.send(WriteItem::Close);
-        let child = self.child.lock().await.take();
-        let Some(mut child) = child else {
-            return;
+        let mut slot = self.child.lock().await;
+        let Some(child) = slot.as_mut() else {
+            return Ok(());
         };
-        // 先给一次优雅退出的机会，超时后强杀。
-        match tokio::time::timeout(SHUTDOWN_GRACE, child.wait()).await {
-            Ok(_) => {}
-            Err(_) => {
-                let _ = child.start_kill();
-                let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
-            }
+        crate::process::terminate(child, self.pid, &self.group).await?;
+        *slot = None;
+        if let Some(registry) = self.registry.upgrade() {
+            registry.remove(self.pid, self.registration_token);
         }
+        Ok(())
+    }
+
+    pub(crate) async fn force_terminate(&self) -> Result<(), ProviderError> {
+        self.group.kill()?;
+        self.reap(true).await
     }
 
     /// 不等待地强杀（崩溃模拟或收尾）。
     pub(crate) async fn kill(&self) {
-        let _ = self.writer.send(WriteItem::Close);
-        let child = self.child.lock().await.take();
-        if let Some(mut child) = child {
-            let _ = child.start_kill();
-            let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
-        }
+        let _ = self.reap(true).await;
     }
 }
 
@@ -361,10 +477,34 @@ async fn write_frame(stdin: &mut ChildStdin, frame: &Value, limit: Duration) -> 
     }
 }
 
-async fn read_loop(stdout: tokio::process::ChildStdout, tx: mpsc::UnboundedSender<CodexIncoming>) {
+async fn read_loop(
+    stdout: tokio::process::ChildStdout,
+    tx: mpsc::UnboundedSender<QueuedFrame>,
+    pid: u32,
+    budget: Arc<std::sync::Mutex<FrameBudgetState>>,
+) {
     let mut lines = BufReader::new(stdout).lines();
-    // EOF 与读错误同义：循环结束后不会再有帧。
-    while let Ok(Some(line)) = lines.next_line().await {
+    let mut deadline = None;
+    loop {
+        let line = if let Some(deadline) = deadline {
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            match tokio::time::timeout_at(
+                deadline.min(tokio::time::Instant::now() + Duration::from_millis(50)),
+                lines.next_line(),
+            )
+            .await
+            {
+                Ok(Ok(Some(line))) => line,
+                _ => break,
+            }
+        } else {
+            tokio::select! {
+                line = lines.next_line() => match line { Ok(Some(line)) => line, _ => break },
+                _ = crate::process::leader_exited(pid) => { deadline = Some(tokio::time::Instant::now() + Duration::from_secs(2)); continue; }
+            }
+        };
         let line = line.trim();
         if line.is_empty() {
             continue;
@@ -376,7 +516,13 @@ async fn read_loop(stdout: tokio::process::ChildStdout, tx: mpsc::UnboundedSende
         if std::env::var_os("REGIA_CODEX_TRACE").is_some() {
             eprintln!("[codex<-] {}", line);
         }
-        if tx.send(classify(raw)).is_err() {
+        let Some(frame) = reserve_frame(&budget, classify(raw), line.len()) else {
+            let _ = tx.send(QueuedFrame::terminal(CodexIncoming::Broken {
+                reason: "codex incoming frame budget exceeded".to_owned(),
+            }));
+            return;
+        };
+        if tx.send(frame).is_err() {
             // 会话任务已丢弃接收端：停止读取，进程由连接关闭流程处理。
             return;
         }
@@ -419,6 +565,67 @@ pub(crate) fn classify(raw: Value) -> CodexIncoming {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reservations_share_count_and_bytes_until_consumed() {
+        let state = Arc::new(std::sync::Mutex::new(FrameBudgetState::default()));
+        let (channel, stream) = crate::stream::EventChannel::pair_with_limits(2, 10);
+        state.lock().unwrap().channel = Some(channel);
+        let frame = || classify(json!({"method": "test"}));
+        let first = reserve_frame(&state, frame(), 6).unwrap();
+        let second = reserve_frame(&state, frame(), 4).unwrap();
+        let mut pump_buffer = std::collections::VecDeque::new();
+        pump_buffer.push_back(first);
+        assert!(reserve_frame(&state, frame(), 1).is_none());
+        assert!(stream.control().is_close_requested());
+        drop(second);
+        drop(pump_buffer);
+        let budget = state.lock().unwrap();
+        assert_eq!((budget.items, budget.bytes), (0, 0));
+    }
+
+    #[test]
+    fn byte_budget_detects_overflow_before_item_budget() {
+        let state = Arc::new(std::sync::Mutex::new(FrameBudgetState::default()));
+        let (channel, _stream) = crate::stream::EventChannel::pair_with_limits(10, 5);
+        state.lock().unwrap().channel = Some(channel);
+        let frame = || classify(json!({"method": "test"}));
+        let _held = reserve_frame(&state, frame(), 4).unwrap();
+        assert!(reserve_frame(&state, frame(), 2).is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn concurrent_shutdown_and_force_reap_wait_for_scripted_child() {
+        let script = "import json,signal\nsignal.signal(signal.SIGTERM,signal.SIG_IGN)\nprint(json.dumps({'jsonrpc':'2.0','method':'ready','params':{}}),flush=True)\nwhile True: signal.pause()";
+        let args = vec!["-c".to_owned(), script.to_owned()];
+        let (connection, mut events) = Connection::spawn(
+            "python3",
+            &args,
+            std::path::Path::new("/"),
+            &[],
+            Duration::from_secs(2),
+            std::sync::Weak::new(),
+            0,
+        )
+        .unwrap();
+        let pid = connection.pid();
+        let ready = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(*ready, CodexIncoming::Notification { .. }));
+        let shutdown = connection.shutdown();
+        let force = connection.reap(true);
+        let (_, result) = tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(shutdown, force) })
+            .await
+            .unwrap();
+        result.unwrap();
+        assert!(
+            !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+            "child was not reaped"
+        );
+    }
 
     #[test]
     fn classifies_frames() {

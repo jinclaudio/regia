@@ -1,0 +1,398 @@
+use regia_core::Core;
+use regia_protocol::event::{EventPayload, PermissionDecision};
+use regia_protocol::ids::CommandId;
+use regia_protocol::methods::{PermissionRespondParams, ThreadCreateParams, ThreadSendParams};
+use regia_providers::fake::{FakeAdapter, FakeConfig, FakePlan};
+use std::sync::Arc;
+
+#[tokio::test]
+async fn command_id_replays_known_failures_after_environment_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = Core::open(dir.path().join("db"), vec![Arc::new(FakeAdapter::new())])
+        .await
+        .unwrap();
+    let cwd = dir.path().join("missing");
+    let params = ThreadCreateParams {
+        command_id: CommandId::new(),
+        provider: "fake".into(),
+        cwd: cwd.to_string_lossy().into(),
+        title: None,
+    };
+    let first = core.create_command(params.clone()).await.unwrap_err();
+    std::fs::create_dir(&cwd).unwrap();
+    let second = core.create_command(params).await.unwrap_err();
+    assert_eq!(
+        serde_json::to_value(first.downcast_ref::<regia_protocol::ProtocolError>().unwrap()).unwrap(),
+        serde_json::to_value(second.downcast_ref::<regia_protocol::ProtocolError>().unwrap()).unwrap()
+    );
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn unavailable_provider_error_replays_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("db");
+    let params = ThreadCreateParams {
+        command_id: CommandId::new(),
+        provider: "fake".into(),
+        cwd: dir.path().to_string_lossy().into(),
+        title: None,
+    };
+    let core = Core::open(db.clone(), vec![]).await.unwrap();
+    let first = core.create_command(params.clone()).await.unwrap_err();
+    let first = first.downcast_ref::<regia_protocol::ProtocolError>().unwrap().clone();
+    core.shutdown().await.unwrap();
+    drop(core);
+    let core = Core::open(db, vec![Arc::new(FakeAdapter::new())]).await.unwrap();
+    let second = core.create_command(params).await.unwrap_err();
+    assert_eq!(
+        serde_json::to_value(first).unwrap(),
+        serde_json::to_value(second.downcast_ref::<regia_protocol::ProtocolError>().unwrap()).unwrap()
+    );
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn persisted_before_broadcast_and_read_connection_is_read_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = Core::open(dir.path().join("db"), vec![Arc::new(FakeAdapter::new())])
+        .await
+        .unwrap();
+    let mut events = core.subscribe();
+    let thread = core.create_thread("fake", dir.path().to_owned(), None).await.unwrap();
+    core.send(thread.thread_id, "hello".into()).await.unwrap();
+    loop {
+        let event = events.recv().await.unwrap();
+        let seq = event.host_seq;
+        let persisted = core.store().execute(move |s| s.events_after(seq - 1, 1)).await.unwrap();
+        assert_eq!(persisted[0], event);
+        if matches!(event.event.payload, EventPayload::TurnEnd { .. }) {
+            break;
+        }
+    }
+    let write = core
+        .readers()
+        .execute(|c| {
+            c.execute("CREATE TABLE forbidden (x)", [])?;
+            Ok(())
+        })
+        .await;
+    assert!(write.is_err());
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+// Scenario: 回合进行中发送
+async fn turn_in_progress_and_permission_already_decided() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = FakeConfig {
+        plans: vec![FakePlan::permission("shell", serde_json::json!({}))],
+        ..Default::default()
+    };
+    let core = Core::open(dir.path().join("db"), vec![Arc::new(FakeAdapter::with_config(config))])
+        .await
+        .unwrap();
+    let mut events = core.subscribe();
+    let thread = core.create_thread("fake", dir.path().to_owned(), None).await.unwrap();
+    core.send(thread.thread_id, "hello".into()).await.unwrap();
+    let request_id = loop {
+        let event = events.recv().await.unwrap();
+        if let EventPayload::PermissionRequest { request_id, .. } = event.event.payload {
+            break request_id;
+        }
+    };
+    let err = core.send(thread.thread_id, "again".into()).await.unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<regia_storage::StorageError>(),
+        Some(regia_storage::StorageError::TurnInProgress(_))
+    ));
+    let params = PermissionRespondParams {
+        command_id: CommandId::new(),
+        request_id,
+        decision: PermissionDecision::Allow,
+    };
+    core.permission_command(params).await.unwrap();
+    let duplicate = PermissionRespondParams {
+        command_id: CommandId::new(),
+        request_id,
+        decision: PermissionDecision::Deny,
+    };
+    let err = core.permission_command(duplicate).await.unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<regia_providers::ProviderError>(),
+        Some(regia_providers::ProviderError::AlreadyDecided { .. })
+    ));
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+// Scenario: 网络重试（重复提交同一 command_id）
+async fn command_id_replays_success_without_duplicate_side_effects() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = Core::open(dir.path().join("db"), vec![Arc::new(FakeAdapter::new())])
+        .await
+        .unwrap();
+    let create = ThreadCreateParams {
+        command_id: CommandId::new(),
+        provider: "fake".into(),
+        cwd: dir.path().to_string_lossy().into(),
+        title: None,
+    };
+    let first = core.create_command(create.clone()).await.unwrap();
+    let second = core.create_command(create).await.unwrap();
+    assert_eq!(first, second);
+    let send = ThreadSendParams {
+        command_id: CommandId::new(),
+        thread_id: first.thread.thread_id,
+        text: "hello".into(),
+    };
+    let first = core.send_command(send.clone()).await.unwrap();
+    let second = core.send_command(send).await.unwrap();
+    assert_eq!(first, second);
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+// Scenario: 停止时有运行中回合
+async fn shutdown_interrupts_running_turn_and_startup_recovers() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let config = FakeConfig {
+        plans: vec![FakePlan::permission("shell", serde_json::json!({}))],
+        ..Default::default()
+    };
+    let core = Core::open(path.clone(), vec![Arc::new(FakeAdapter::with_config(config))])
+        .await
+        .unwrap();
+    let mut events = core.subscribe();
+    let thread = core.create_thread("fake", dir.path().to_owned(), None).await.unwrap();
+    let turn = core.send(thread.thread_id, "hello".into()).await.unwrap();
+    loop {
+        if matches!(
+            events.recv().await.unwrap().event.payload,
+            EventPayload::PermissionRequest { .. }
+        ) {
+            break;
+        }
+    }
+    core.shutdown().await.unwrap();
+    let row = core
+        .store()
+        .execute(move |store| store.turn(turn))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.state, regia_storage::TurnState::Interrupted);
+    let orphan = regia_protocol::ids::TurnId::new();
+    core.store()
+        .execute(move |store| store.start_turn(thread.thread_id, orphan, 1))
+        .await
+        .unwrap();
+    let host = core.host_id();
+    drop(core);
+    let restarted = Core::open(path, vec![Arc::new(FakeAdapter::new())]).await.unwrap();
+    assert_eq!(restarted.host_id(), host);
+    let row = restarted
+        .store()
+        .execute(move |store| store.turn(orphan))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.state, regia_storage::TurnState::Interrupted);
+    restarted.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+// Scenario: 两个客户端同时回应
+async fn concurrent_permission_responses_accept_only_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = FakeConfig {
+        plans: vec![FakePlan::permission("shell", serde_json::json!({}))],
+        ..Default::default()
+    };
+    let core = Core::open(dir.path().join("db"), vec![Arc::new(FakeAdapter::with_config(config))])
+        .await
+        .unwrap();
+    let mut events = core.subscribe();
+    let thread = core.create_thread("fake", dir.path().to_owned(), None).await.unwrap();
+    core.send(thread.thread_id, "hello".into()).await.unwrap();
+    let request_id = loop {
+        if let EventPayload::PermissionRequest { request_id, .. } = events.recv().await.unwrap().event.payload {
+            break request_id;
+        }
+    };
+    let one = PermissionRespondParams {
+        command_id: CommandId::new(),
+        request_id,
+        decision: PermissionDecision::Allow,
+    };
+    let two = PermissionRespondParams {
+        command_id: CommandId::new(),
+        request_id,
+        decision: PermissionDecision::Deny,
+    };
+    let (a, b) = tokio::join!(core.permission_command(one), core.permission_command(two));
+    assert_ne!(a.is_ok(), b.is_ok());
+    let error = if let Err(error) = a { error } else { b.unwrap_err() };
+    assert!(matches!(
+        error.downcast_ref::<regia_providers::ProviderError>(),
+        Some(regia_providers::ProviderError::AlreadyDecided { .. })
+    ));
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn missing_thread_is_a_structured_storage_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = Core::open(dir.path().join("db"), vec![Arc::new(FakeAdapter::new())])
+        .await
+        .unwrap();
+    let id = regia_protocol::ids::ThreadId::new();
+    let error = core.send(id, "hello".into()).await.unwrap_err();
+    assert!(
+        matches!(error.downcast_ref::<regia_storage::StorageError>(), Some(regia_storage::StorageError::ThreadNotFound(found)) if *found == id)
+    );
+    core.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn shutdown_reaps_scripted_claude_that_never_acknowledges_cancel() {
+    use regia_protocol::event::TurnOutcome;
+    use regia_providers::claude::ClaudeAdapter;
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let script = "import json,os,signal,sys\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\nprint(json.dumps({'type':'system','subtype':'init','session_id':str(os.getpid())}),flush=True)\nwhile True: signal.pause()";
+    let adapter = ClaudeAdapter::with_program("python3").with_args(["-c".to_owned(), script.to_owned()]);
+    let core = Core::open(dir.path().join("db"), vec![Arc::new(adapter)])
+        .await
+        .unwrap();
+    let mut events = core.subscribe();
+    let thread = core
+        .create_thread("claude-code", dir.path().to_owned(), None)
+        .await
+        .unwrap();
+    let pid = loop {
+        let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if let EventPayload::NativeSessionAssigned { native_session_id } = event.event.payload {
+            break native_session_id.0.parse::<u32>().unwrap();
+        }
+    };
+    let turn = core.send(thread.thread_id, "hold".into()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(8), core.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+        "child was not reaped"
+    );
+    let row = core
+        .store()
+        .execute(move |store| store.turn(turn))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.state, regia_storage::TurnState::Interrupted);
+    let history = core
+        .store()
+        .execute(move |store| store.events_after(0, 100))
+        .await
+        .unwrap();
+    assert!(history.iter().any(|e| matches!(
+        e.event.payload,
+        EventPayload::TurnEnd {
+            outcome: TurnOutcome::Interrupted,
+            ..
+        }
+    )));
+}
+
+// Scenario: 副作用完成后、结果持久化前崩溃，重试不能再次执行。
+#[tokio::test]
+async fn pending_command_after_side_effect_is_not_replayed_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let core = Core::open(path.clone(), vec![Arc::new(FakeAdapter::new())])
+        .await
+        .unwrap();
+    let mut events = core.subscribe();
+    let thread = core.create_thread("fake", dir.path().to_owned(), None).await.unwrap();
+    let params = ThreadSendParams {
+        command_id: CommandId::new(),
+        thread_id: thread.thread_id,
+        text: "once".into(),
+    };
+    let key = params.command_id.to_string();
+    let reserved = key.clone();
+    core.store()
+        .execute(move |store| store.reserve_command(&reserved, "thread.send", 1))
+        .await
+        .unwrap();
+    let turn = core.send(thread.thread_id, "once".into()).await.unwrap();
+    loop {
+        if matches!(events.recv().await.unwrap().event.payload, EventPayload::TurnEnd { .. }) {
+            break;
+        }
+    }
+    core.shutdown().await.unwrap();
+    drop(core);
+    let restarted = Core::open(path, vec![Arc::new(FakeAdapter::new())]).await.unwrap();
+    let error = restarted.send_command(params).await.unwrap_err();
+    assert_eq!(
+        error
+            .downcast_ref::<regia_core::CommandOutcomeUnknown>()
+            .unwrap()
+            .command_id,
+        key
+    );
+    let turns = restarted
+        .store()
+        .execute(move |store| store.turns_for_thread(thread.thread_id))
+        .await
+        .unwrap();
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].turn_id, turn);
+    restarted.shutdown().await.unwrap();
+}
+
+// Scenario: 并发重试相同 command_id 只执行一次并返回同一个结果。
+#[tokio::test]
+async fn concurrent_identical_commands_replay_the_same_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = Core::open(dir.path().join("db"), vec![Arc::new(FakeAdapter::new())])
+        .await
+        .unwrap();
+    let params = ThreadCreateParams {
+        command_id: CommandId::new(),
+        provider: "fake".into(),
+        cwd: dir.path().to_string_lossy().into(),
+        title: None,
+    };
+    let (a, b) = tokio::join!(core.create_command(params.clone()), core.create_command(params));
+    assert_eq!(a.unwrap(), b.unwrap());
+    assert_eq!(core.store().execute(|s| s.threads()).await.unwrap().len(), 1);
+    core.shutdown().await.unwrap();
+}
+
+// Scenario: 可证明未执行的失败也必须重放首次结果。
+#[tokio::test]
+async fn known_pre_execution_failure_replays_original_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = Core::open(dir.path().join("db"), vec![Arc::new(FakeAdapter::new())])
+        .await
+        .unwrap();
+    let mut params = ThreadCreateParams {
+        command_id: CommandId::new(),
+        provider: "fake".into(),
+        cwd: dir.path().join("missing").to_string_lossy().into(),
+        title: None,
+    };
+    assert!(core.create_command(params.clone()).await.is_err());
+    params.cwd = dir.path().to_string_lossy().into();
+    assert!(core.create_command(params).await.is_err());
+    core.shutdown().await.unwrap();
+}

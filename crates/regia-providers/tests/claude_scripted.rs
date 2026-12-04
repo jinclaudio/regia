@@ -1712,3 +1712,272 @@ mod regressions {
         );
     }
 }
+
+#[cfg(target_os = "linux")]
+#[path = "support/process_tree.rs"]
+mod process_tree;
+
+// Scenario: 关闭时终止并回收 Provider 进程组。
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn close_terminates_term_ignoring_descendant() {
+    use regia_protocol::event::EventPayload;
+    use regia_protocol::ids::TurnId;
+    use regia_providers::{SessionContext, TurnInput};
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("script.json");
+    let pids = dir.path().join("pids");
+    let _pid_guard = process_tree::PidFileGuard(pids.clone());
+    std::fs::write(
+        &script,
+        json!([{"match":"hello","frames":[{"$delta":"ready"}]}]).to_string(),
+    )
+    .unwrap();
+    let args = vec![
+        process_tree::wrapper().display().to_string(),
+        pids.display().to_string(),
+        scripted_cli().display().to_string(),
+        "--script".into(),
+        script.display().to_string(),
+    ];
+    let adapter = ClaudeAdapter::with_program("python3").with_args(args);
+    let mut session = adapter.start_session(SessionContext::new(dir.path())).await.unwrap();
+    let mut stream = session.take_stream().unwrap();
+    session.send(TurnId::new(), TurnInput::new("hello")).await.unwrap();
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(10), stream.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if matches!(event.payload(), EventPayload::NativeSessionAssigned { .. }) {
+            break;
+        }
+    }
+    let (parent, descendant) = process_tree::read_pids(&pids);
+    let _guard = process_tree::TreeGuard(parent, descendant);
+    tokio::time::timeout(Duration::from_secs(10), session.close())
+        .await
+        .unwrap()
+        .unwrap();
+    process_tree::assert_stopped_and_reaped(parent, descendant).await;
+}
+
+// Scenario: leader 崩溃且孙进程持有 stdout 时仍须终止进程组。
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn crashed_leader_with_inherited_stdout_still_kills_descendant() {
+    use regia_protocol::event::{EventPayload, TurnOutcome};
+    use regia_protocol::ids::TurnId;
+    use regia_providers::{SessionContext, TurnInput};
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("script.json");
+    let pids = dir.path().join("pids");
+    let _pid_guard = process_tree::PidFileGuard(pids.clone());
+    std::fs::write(
+        &script,
+        json!([{"match":"crash","frames":[{"$delta":"before-crash"},{"$crash":7}]}]).to_string(),
+    )
+    .unwrap();
+    let args = vec![
+        process_tree::wrapper().display().to_string(),
+        pids.display().to_string(),
+        scripted_cli().display().to_string(),
+        "--script".into(),
+        script.display().to_string(),
+    ];
+    let adapter = ClaudeAdapter::with_program("python3").with_args(args);
+    let ctx = SessionContext::new(dir.path()).with_env("REGIA_TREE_INHERIT_STDOUT", "1");
+    let mut session = adapter.start_session(ctx).await.unwrap();
+    let mut stream = session.take_stream().unwrap();
+    session.send(TurnId::new(), TurnInput::new("crash")).await.unwrap();
+    let mut guard = None;
+    let mut saw_text = false;
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(8), stream.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match event.payload() {
+            EventPayload::NativeSessionAssigned { .. } => {
+                let (p, d) = process_tree::read_pids(&pids);
+                guard = Some(process_tree::TreeGuard(p, d));
+            }
+            EventPayload::TextDelta { text } if text == "before-crash" => saw_text = true,
+            EventPayload::TurnEnd {
+                outcome: TurnOutcome::Failed,
+                ..
+            } => break,
+            _ => {}
+        }
+    }
+    assert!(saw_text);
+    let guard = guard.expect("init before crash");
+    tokio::time::timeout(Duration::from_secs(8), session.close())
+        .await
+        .unwrap()
+        .unwrap();
+    process_tree::assert_stopped_and_reaped(guard.0, guard.1).await;
+}
+
+// Scenario: continuous descendant output cannot extend the drain deadline.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn chattering_descendant_cannot_extend_drain_deadline() {
+    use regia_protocol::event::{EventPayload, TurnOutcome};
+    use regia_protocol::ids::TurnId;
+    use regia_providers::{SessionContext, TurnInput};
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("script.json");
+    let pids = dir.path().join("pids");
+    let _pid_guard = process_tree::PidFileGuard(pids.clone());
+    std::fs::write(
+        &script,
+        json!([{"match":"crash","frames":[{"$delta":"before-crash"},{"$crash":7}]}]).to_string(),
+    )
+    .unwrap();
+    let args = vec![
+        process_tree::wrapper().display().to_string(),
+        pids.display().to_string(),
+        scripted_cli().display().to_string(),
+        "--script".into(),
+        script.display().to_string(),
+    ];
+    let adapter = ClaudeAdapter::with_program("python3").with_args(args);
+    let ctx = SessionContext::new(dir.path())
+        .with_env("REGIA_TREE_INHERIT_STDOUT", "1")
+        .with_env("REGIA_TREE_CHATTER", "1");
+    let mut session = adapter.start_session(ctx).await.unwrap();
+    let mut stream = session.take_stream().unwrap();
+    session.send(TurnId::new(), TurnInput::new("crash")).await.unwrap();
+    let mut guard = None;
+    let mut saw_text = false;
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(8), stream.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match event.payload() {
+            EventPayload::NativeSessionAssigned { .. } => {
+                let (p, d) = process_tree::read_pids(&pids);
+                guard = Some(process_tree::TreeGuard(p, d));
+            }
+            EventPayload::TextDelta { text } if text == "before-crash" => saw_text = true,
+            EventPayload::TurnEnd {
+                outcome: TurnOutcome::Failed,
+                ..
+            } => break,
+            _ => {}
+        }
+    }
+    assert!(saw_text);
+    let guard = guard.expect("init before crash");
+    tokio::time::timeout(Duration::from_secs(8), session.close())
+        .await
+        .unwrap()
+        .unwrap();
+    process_tree::assert_stopped_and_reaped(guard.0, guard.1).await;
+}
+
+#[tokio::test]
+async fn error_result_finishes_once_and_session_accepts_next_turn() {
+    use regia_protocol::event::{EventPayload, TurnOutcome};
+    use regia_protocol::ids::TurnId;
+    use regia_providers::{SessionContext, TurnInput};
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("script.json");
+    std::fs::write(
+        &script,
+        json!([
+            {"match":"first", "frames":[{"$result":{"subtype":"error_during_execution","is_error":true}}]},
+            {"match":"second", "frames":[{"$delta":"ok"}]}
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let mut session = script_cli_adapter(&script)
+        .start_session(SessionContext::new(dir.path()))
+        .await
+        .unwrap();
+    let mut stream = session.take_stream().unwrap();
+    session.send(TurnId::new(), TurnInput::new("first")).await.unwrap();
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(10), stream.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if matches!(
+            event.payload(),
+            EventPayload::TurnEnd {
+                outcome: TurnOutcome::Failed,
+                ..
+            }
+        ) {
+            break;
+        }
+    }
+    session.send(TurnId::new(), TurnInput::new("second")).await.unwrap();
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(10), stream.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if matches!(
+            event.payload(),
+            EventPayload::TurnEnd {
+                outcome: TurnOutcome::Completed,
+                ..
+            }
+        ) {
+            break;
+        }
+    }
+    session.close().await.unwrap();
+}
+
+// Scenario: force termination may race a graceful close.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn force_terminate_races_close_and_reaps_descendant() {
+    use regia_protocol::event::EventPayload;
+    use regia_protocol::ids::TurnId;
+    use regia_providers::{SessionContext, TurnInput};
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("script.json");
+    let pids = dir.path().join("pids");
+    let _pid_guard = process_tree::PidFileGuard(pids.clone());
+    std::fs::write(
+        &script,
+        json!([{"match":"hello","frames":[{"$delta":"ready"}]}]).to_string(),
+    )
+    .unwrap();
+    let args = vec![
+        process_tree::wrapper().display().to_string(),
+        pids.display().to_string(),
+        scripted_cli().display().to_string(),
+        "--script".into(),
+        script.display().to_string(),
+    ];
+    let adapter = ClaudeAdapter::with_program("python3").with_args(args);
+    let mut session = adapter.start_session(SessionContext::new(dir.path())).await.unwrap();
+    let mut stream = session.take_stream().unwrap();
+    session.send(TurnId::new(), TurnInput::new("hello")).await.unwrap();
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(10), stream.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if matches!(event.payload(), EventPayload::NativeSessionAssigned { .. }) {
+            break;
+        }
+    }
+    let (parent, descendant) = process_tree::read_pids(&pids);
+    let _guard = process_tree::TreeGuard(parent, descendant);
+    let (closed, forced) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(session.close(), session.force_terminate())
+    })
+    .await
+    .unwrap();
+    closed.unwrap();
+    forced.unwrap();
+    process_tree::assert_stopped_and_reaped(parent, descendant).await;
+}

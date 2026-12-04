@@ -38,7 +38,7 @@
 //!   被丢弃或迟到的服务端请求统一回 JSON-RPC 错误，不会静默消失。
 
 use crate::codex::mapping::{Approval, MappedFrame, PROVIDER, map_frame};
-use crate::codex::native::{CodexIncoming, Connection, RpcError};
+use crate::codex::native::{CodexIncoming, Connection, QueuedFrame, RpcError};
 use crate::codex::types::{
     AskForApproval, ClientInfo, InitializeCapabilities, InitializeParams, SandboxMode, ThreadInfo, ThreadResumeParams,
     ThreadStartParams, TurnInterruptParams, TurnStartParams, TurnSteerParams, UserInput, Version,
@@ -234,6 +234,7 @@ pub struct CodexAdapter {
     config: CodexConfig,
     /// `probe()` / 握手解析到的版本；`config.version` 优先。
     version: Arc<Mutex<Option<Version>>>,
+    processes: Arc<crate::process::ProcessRegistry>,
 }
 
 impl CodexAdapter {
@@ -245,6 +246,7 @@ impl CodexAdapter {
         Self {
             config,
             version: Arc::new(Mutex::new(None)),
+            processes: Arc::default(),
         }
     }
 
@@ -283,6 +285,10 @@ impl ProviderAdapter for CodexAdapter {
 
     fn capabilities(&self) -> Capabilities {
         CodexAdapter::capabilities(self)
+    }
+
+    async fn shutdown(&self) {
+        self.processes.shutdown().await;
     }
 
     async fn probe(&self) -> Result<Option<String>, ProviderError> {
@@ -411,7 +417,7 @@ impl ProviderAdapter for CodexAdapter {
         let version = self.note_version(&init);
         let params = ThreadResumeParams {
             thread_id: lease.id.0.clone(),
-            exclude_turns: true,
+            exclude_turns: false,
             cwd: Some(ctx.cwd.to_string_lossy().into_owned()),
             approval_policy: self.config.approval_policy,
             sandbox: self.config.sandbox,
@@ -492,14 +498,27 @@ impl CodexAdapter {
     fn connect(
         &self,
         ctx: &SessionContext,
-    ) -> Result<(Arc<Connection>, mpsc::UnboundedReceiver<CodexIncoming>), ProviderError> {
-        Connection::spawn(
-            &self.config.program,
-            &self.config.args,
-            &ctx.cwd,
-            &ctx.env,
-            self.config.write_timeout,
-        )
+    ) -> Result<(Arc<Connection>, mpsc::UnboundedReceiver<QueuedFrame>), ProviderError> {
+        self.processes.spawn(|registration_token| {
+            let (connection, incoming) = Connection::spawn(
+                &self.config.program,
+                &self.config.args,
+                &ctx.cwd,
+                &ctx.env,
+                self.config.write_timeout,
+                Arc::downgrade(&self.processes),
+                registration_token,
+            )?;
+            let pid = connection.pid();
+            let owned = connection.clone();
+            let cleanup = Arc::new(move || {
+                let connection = owned.clone();
+                Box::pin(async move {
+                    let _ = connection.force_terminate().await;
+                }) as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+            });
+            Ok((pid, cleanup, (connection, incoming)))
+        })
     }
 
     /// 握手：`initialize` 请求 + `initialized` 通知。返回 `initialize` 的结果帧。
@@ -509,9 +528,9 @@ impl CodexAdapter {
     async fn handshake(
         &self,
         connection: &Arc<Connection>,
-        incoming: mpsc::UnboundedReceiver<CodexIncoming>,
-        skipped: &mut Vec<CodexIncoming>,
-    ) -> Result<(Value, mpsc::UnboundedReceiver<CodexIncoming>), ProviderError> {
+        incoming: mpsc::UnboundedReceiver<QueuedFrame>,
+        skipped: &mut Vec<QueuedFrame>,
+    ) -> Result<(Value, mpsc::UnboundedReceiver<QueuedFrame>), ProviderError> {
         let params = InitializeParams {
             client_info: ClientInfo {
                 name: CLIENT_NAME.to_owned(),
@@ -543,14 +562,15 @@ impl CodexAdapter {
         &self,
         ctx: SessionContext,
         connection: Arc<Connection>,
-        incoming: mpsc::UnboundedReceiver<CodexIncoming>,
-        skipped: Vec<CodexIncoming>,
+        incoming: mpsc::UnboundedReceiver<QueuedFrame>,
+        skipped: Vec<QueuedFrame>,
         native_id: NativeSessionId,
         lease: Lease,
         version: Option<Version>,
         thread_response: Value,
     ) -> Session {
         let (channel, stream) = EventChannel::pair();
+        connection.attach_channel(channel.clone());
         let control = stream.control();
         let shared = Arc::new(Mutex::new(Shared {
             native_id: Some(native_id.clone()),
@@ -561,13 +581,20 @@ impl CodexAdapter {
         // 会话建立时就已知原生线程 id：立即发出会话级事件。
         // `native` 就是服务端实际发出的 `thread/start` / `thread/resume` 响应帧（含 `id`
         // 与信封），不重建、不包装。
+        let completed_native = thread_response
+            .pointer("/result/thread/turns")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|turn| turn.get("id").and_then(Value::as_str).map(str::to_owned))
+            .collect();
         channel.send(AdapterEvent::native_session_assigned(
             native_id.clone(),
             PROVIDER,
             thread_response,
         ));
 
-        let buffer: VecDeque<CodexIncoming> = skipped.into();
+        let buffer: VecDeque<QueuedFrame> = skipped.into();
         let pump = Pump {
             connection: connection.clone(),
             channel: channel.clone(),
@@ -579,7 +606,7 @@ impl CodexAdapter {
             buffer,
             lease: Some(lease),
             turn: None,
-            completed_native: HashSet::new(),
+            completed_native,
             pending: HashMap::new(),
             pending_requests: HashMap::new(),
             deadlines: Vec::new(),
@@ -638,13 +665,13 @@ struct RoutedResponse {
 
 async fn request_routed<T: serde::Serialize>(
     connection: Arc<Connection>,
-    mut incoming: mpsc::UnboundedReceiver<CodexIncoming>,
-    skipped: &mut Vec<CodexIncoming>,
+    mut incoming: mpsc::UnboundedReceiver<QueuedFrame>,
+    skipped: &mut Vec<QueuedFrame>,
     method: &str,
     params: &T,
     timeout: Duration,
     resume_id: Option<NativeSessionId>,
-) -> Result<(RoutedResponse, mpsc::UnboundedReceiver<CodexIncoming>), ProviderError> {
+) -> Result<(RoutedResponse, mpsc::UnboundedReceiver<QueuedFrame>), ProviderError> {
     let params = serde_json::to_value(params).map_err(ProviderError::internal)?;
     let id = connection.allocate_id();
     let frame = connection.request_frame(method, id, params);
@@ -678,31 +705,35 @@ async fn request_routed<T: serde::Serialize>(
             }
             Ok(Some(frame)) => frame,
         };
-        match next {
-            CodexIncoming::Response {
-                id: got,
-                result,
-                error,
-                raw,
-            } if got.as_i64() == Some(id) => {
-                if let Some(error) = error {
-                    let rpc = RpcError::from_value(&error);
-                    return Err(resume_error(method, rpc, resume_id.clone()));
+        if matches!(&*next, CodexIncoming::Response { id: got, .. } if got.as_i64() == Some(id)) {
+            let next = next.into_frame();
+            match next {
+                CodexIncoming::Response {
+                    id: got,
+                    result,
+                    error,
+                    raw,
+                } if got.as_i64() == Some(id) => {
+                    if let Some(error) = error {
+                        let rpc = RpcError::from_value(&error);
+                        return Err(resume_error(method, rpc, resume_id.clone()));
+                    }
+                    return Ok((
+                        RoutedResponse {
+                            result: result.unwrap_or(Value::Null),
+                            raw,
+                        },
+                        incoming,
+                    ));
                 }
-                return Ok((
-                    RoutedResponse {
-                        result: result.unwrap_or(Value::Null),
-                        raw,
-                    },
-                    incoming,
-                ));
+                _ => unreachable!(),
             }
-            other => {
-                if std::env::var_os("REGIA_CODEX_TRACE").is_some() {
-                    eprintln!("[codex pre-pump] {}", other.raw().cloned().unwrap_or(Value::Null));
-                }
-                skipped.push(other);
+        } else {
+            let other = next;
+            if std::env::var_os("REGIA_CODEX_TRACE").is_some() {
+                eprintln!("[codex pre-pump] {}", other.raw().cloned().unwrap_or(Value::Null));
             }
+            skipped.push(other);
         }
     }
 }
@@ -869,6 +900,11 @@ impl SessionDriver for CodexSession {
         .await
     }
 
+    async fn force_terminate(&self) -> Result<(), ProviderError> {
+        self.control.request_close();
+        self.connection.force_terminate().await
+    }
+
     async fn close(&self) -> Result<(), ProviderError> {
         {
             let mut state = self.shared.lock().expect("codex state poisoned");
@@ -883,8 +919,7 @@ impl SessionDriver for CodexSession {
                 self.connection.kill().await;
             }
         }
-        self.connection.shutdown().await;
-        Ok(())
+        self.connection.reap(true).await
     }
 }
 
@@ -980,7 +1015,7 @@ struct Pump {
     request_timeout: Duration,
     cancel_confirm_timeout: Duration,
     /// 原生回合 id 未知时缓冲的帧（含握手 / 线程建立期间提前到达的帧）。
-    buffer: VecDeque<CodexIncoming>,
+    buffer: VecDeque<QueuedFrame>,
     /// 会话租约；后台任务退出时释放。
     lease: Option<Lease>,
     /// 当前回合（至多一个）。
@@ -1026,11 +1061,10 @@ enum Step {
 }
 
 impl Pump {
-    async fn run(
-        mut self,
-        mut incoming: mpsc::UnboundedReceiver<CodexIncoming>,
-        mut cmds: mpsc::UnboundedReceiver<Cmd>,
-    ) {
+    async fn run(mut self, mut incoming: mpsc::UnboundedReceiver<QueuedFrame>, mut cmds: mpsc::UnboundedReceiver<Cmd>) {
+        let mut limit_changes = self.channel.limit_changes();
+        let limits = *limit_changes.borrow_and_update();
+        self.connection.check_budget(limits);
         loop {
             // 先处理所有「原生回合 id 已知」的缓冲帧，再进入等待。
             if let Step::Stop = self.drain().await {
@@ -1042,6 +1076,12 @@ impl Pump {
             }
             let next_deadline = self.next_deadline();
             tokio::select! {
+                result = limit_changes.changed() => {
+                    if result.is_ok() {
+                        let limits = *limit_changes.borrow_and_update();
+                        self.connection.check_budget(limits);
+                    }
+                },
                 () = sleep_until_opt(next_deadline) => {
                     if let Some(deadline) = next_deadline
                         && self.expire(deadline).await.is_none() {
@@ -1078,6 +1118,7 @@ impl Pump {
         self.fail_pending_requests("session closed");
         // 回收子进程（有上限）后才释放租约与发送端。
         self.connection.shutdown().await;
+        self.connection.detach_channel();
         self.lease = None;
         // `channel` 随 `self` 一起 drop：这是流结束的唯一来源。
     }
@@ -1085,7 +1126,7 @@ impl Pump {
     /// 处理缓冲区里所有可处理的帧。返回 `Stop` 表示会话必须收尾。
     async fn drain(&mut self) -> Step {
         while let Some(frame) = self.take_ready() {
-            if let Step::Stop = self.handle_frame(frame).await {
+            if let Step::Stop = self.handle_frame(frame.into_frame()).await {
                 return Step::Stop;
             }
         }
@@ -1137,7 +1178,7 @@ impl Pump {
                         json!({"type": "codex_turn_start_timeout", "detail": detail}),
                     );
                     if let Some(reply) = reply {
-                        let _ = reply.send(Err(ProviderError::Internal { detail }));
+                        let _ = reply.send(Ok(()));
                     }
                     self.mark_stopped();
                     return None;
@@ -1234,7 +1275,7 @@ impl Pump {
                 "cannot serialize turn/start",
                 json!({"type": "codex_turn_start_error"}),
             );
-            let _ = reply.send(Err(ProviderError::internal("turn/start params")));
+            let _ = reply.send(Ok(()));
             return;
         };
         let id = self.connection.allocate_id();
@@ -1455,8 +1496,8 @@ impl Pump {
     }
 
     /// 入队一帧：响应按 id 关联后就地处理（不阻塞缓冲帧的放行），其余按归属入缓冲。
-    fn enqueue(&mut self, frame: CodexIncoming) {
-        match &frame {
+    fn enqueue(&mut self, frame: QueuedFrame) {
+        match &*frame {
             CodexIncoming::Closed => {
                 self.terminal.get_or_insert(Terminal::Closed);
                 return;
@@ -1508,6 +1549,17 @@ impl Pump {
         match request {
             PendingRequest::TurnStart { local, reply } => {
                 if let Some(err) = rpc_error {
+                    // This exact server rejection says no new turn was started.
+                    // Other RPC errors are ambiguous and keep the existing failure path.
+                    if err.message == "turn already in progress"
+                        && self
+                            .turn
+                            .as_ref()
+                            .is_some_and(|turn| turn.local == local && turn.native.is_none())
+                    {
+                        self.reject_duplicate_start(local, reply);
+                        return;
+                    }
                     let detail = format!("codex `turn/start` failed: {err}");
                     self.fail_turn(
                         local,
@@ -1516,7 +1568,7 @@ impl Pump {
                         json!({"type": "codex_turn_start_error", "error": err.message, "response": raw}),
                     );
                     if let Some(reply) = reply {
-                        let _ = reply.send(Err(ProviderError::Internal { detail }));
+                        let _ = reply.send(Ok(()));
                     }
                     return;
                 }
@@ -1535,12 +1587,14 @@ impl Pump {
                         json!({"type": "codex_turn_start_error", "response": result, "raw": raw}),
                     );
                     if let Some(reply) = reply {
-                        let _ = reply.send(Err(ProviderError::Internal {
-                            detail: detail.to_owned(),
-                        }));
+                        let _ = reply.send(Ok(()));
                     }
                     return;
                 };
+                if self.completed_native.contains(&native) {
+                    self.reject_duplicate_start(local, reply);
+                    return;
+                }
                 if let Some(turn) = self.turn.as_mut()
                     && turn.local == local
                     && turn.native.is_none()
@@ -1631,7 +1685,7 @@ impl Pump {
     ///
     /// 帧在入队时可能合法、在出队时却已不可归属（回合在原生 id 到达前就结束了）。
     /// 这类帧必须当场清掉，不能留在队首阻塞后续帧；被丢弃的请求仍要回错误。
-    fn take_ready(&mut self) -> Option<CodexIncoming> {
+    fn take_ready(&mut self) -> Option<QueuedFrame> {
         loop {
             let native = frame_turn_id(self.buffer.front()?);
             match self.admit(native.as_deref()) {
@@ -1647,6 +1701,21 @@ impl Pump {
                     return self.buffer.pop_front();
                 }
             }
+        }
+    }
+
+    fn reject_duplicate_start(&mut self, local: TurnId, reply: Option<oneshot::Sender<Result<(), ProviderError>>>) {
+        if let Some(turn) = self.turn.take()
+            && let Some(cancel) = turn.cancel
+        {
+            cancel.settle(cancel_outcome(local, TurnOutcome::Failed, self.stopped()));
+        }
+        self.cancel_deadline = None;
+        for (expected, _, deferred) in std::mem::take(&mut self.deferred_steers) {
+            let _ = deferred.send(Err(ProviderError::TurnNotRunning { turn_id: expected }));
+        }
+        if let Some(reply) = reply {
+            let _ = reply.send(Err(ProviderError::TurnInProgressUnknown));
         }
     }
 
@@ -1961,7 +2030,7 @@ impl Pump {
             match request {
                 PendingRequest::TurnStart { reply, .. } => {
                     if let Some(reply) = reply {
-                        let _ = reply.send(Err(ProviderError::Unavailable { detail: reason }));
+                        let _ = reply.send(Ok(()));
                     }
                 }
                 PendingRequest::Interrupt => {}

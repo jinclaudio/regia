@@ -4,7 +4,7 @@ expression: payload
 ---
 {
   "type": "native_event",
-  "provider": "claude_code",
+  "provider": "claude-code",
   "raw": {
     "subtype": "init",
     "type": "system"

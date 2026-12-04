@@ -151,6 +151,16 @@ pub struct CommandOutcome<T> {
     pub replayed: bool,
 }
 
+/// A durable command reservation prevents an external side effect from being replayed.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CommandReservation {
+    Reserved,
+    Pending,
+    Completed(Value),
+}
+
+const COMMAND_PENDING: &str = "{\"__regia_internal_pending__\":true}";
+
 /// 权限请求的决议结果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PermissionDecisionOutcome {
@@ -430,6 +440,80 @@ pub struct Store {
     path: Option<PathBuf>,
 }
 
+/// Read-only query view over an existing SQLite connection.
+/// The caller controls connection opening and pooling; this view never writes.
+pub struct ReadStore<'a> {
+    conn: &'a Connection,
+}
+
+impl<'a> ReadStore<'a> {
+    pub fn new(conn: &'a Connection) -> Self {
+        Self { conn }
+    }
+
+    pub fn thread(&self, thread_id: ThreadId) -> Result<Option<ThreadInfo>> {
+        let sql = format!("SELECT {THREAD_COLUMNS} FROM threads t WHERE t.thread_id = ?1");
+        Ok(self
+            .conn
+            .query_row(&sql, [thread_id.to_string()], row_to_thread)
+            .optional()?)
+    }
+
+    pub fn threads(&self) -> Result<Vec<ThreadInfo>> {
+        let sql = format!("SELECT {THREAD_COLUMNS} FROM threads t ORDER BY t.last_activity_ms DESC, t.created_ms DESC");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([], row_to_thread)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn last_host_seq(&self) -> Result<u64> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                [HOST_SEQ_HIGH_WATER_KEY],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .map(|raw| {
+                raw.parse::<u64>()
+                    .map_err(|e| StorageError::Corrupt(format!("meta.{HOST_SEQ_HIGH_WATER_KEY} = {raw:?}: {e}")))
+            })
+            .transpose()?
+            .unwrap_or(0))
+    }
+
+    pub fn events_after(&self, after_host_seq: u64, limit: u32) -> Result<Vec<EventEnvelope>> {
+        let Some(cursor) = bindable_seq(after_host_seq) else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT host_seq, thread_id, thread_seq, turn_id, ts_ms, event_json FROM events
+             WHERE host_seq > ?1 ORDER BY host_seq LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![cursor, i64::from(limit)], row_to_envelope)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn thread_events(&self, thread_id: ThreadId, from_seq: u64, limit: u32) -> Result<EventsPage> {
+        let Some(cursor) = bindable_seq(from_seq) else {
+            return Ok(EventsPage {
+                events: Vec::new(),
+                has_more: false,
+            });
+        };
+        let mut stmt = self.conn.prepare_cached(THREAD_EVENTS_SQL)?;
+        let rows = stmt.query_map(
+            params![thread_id.to_string(), cursor, i64::from(limit).saturating_add(1)],
+            row_to_envelope,
+        )?;
+        let mut events = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        let has_more = events.len() > limit as usize;
+        events.truncate(limit as usize);
+        Ok(EventsPage { events, has_more })
+    }
+}
+
 impl std::fmt::Debug for Store {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Store")
@@ -601,18 +685,11 @@ impl Store {
     }
 
     pub fn thread(&self, thread_id: ThreadId) -> Result<Option<ThreadInfo>> {
-        let sql = format!("SELECT {THREAD_COLUMNS} FROM threads t WHERE t.thread_id = ?1");
-        Ok(self
-            .conn
-            .query_row(&sql, [thread_id.to_string()], row_to_thread)
-            .optional()?)
+        ReadStore::new(&self.conn).thread(thread_id)
     }
 
     pub fn threads(&self) -> Result<Vec<ThreadInfo>> {
-        let sql = format!("SELECT {THREAD_COLUMNS} FROM threads t ORDER BY t.last_activity_ms DESC, t.created_ms DESC");
-        let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map([], row_to_thread)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        ReadStore::new(&self.conn).threads()
     }
 
     pub fn delete_thread(&mut self, thread_id: ThreadId) -> Result<()> {
@@ -695,6 +772,50 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Begin a turn and commit its initial events in the same transaction.
+    pub fn start_turn_with_events(
+        &mut self,
+        thread_id: ThreadId,
+        turn_id: TurnId,
+        now_ms: i64,
+        events: Vec<NewEvent>,
+    ) -> Result<Vec<EventEnvelope>> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let exists = tx
+            .query_row(
+                "SELECT 1 FROM threads WHERE thread_id = ?1",
+                [thread_id.to_string()],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if !exists {
+            return Err(StorageError::ThreadNotFound(thread_id));
+        }
+        let running = tx
+            .query_row(
+                "SELECT 1 FROM turns WHERE thread_id = ?1 AND status = 'running' LIMIT 1",
+                [thread_id.to_string()],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if running {
+            return Err(StorageError::TurnInProgress(thread_id));
+        }
+        tx.execute(
+            "INSERT INTO turns (turn_id, thread_id, status, started_ms) VALUES (?1, ?2, 'running', ?3)",
+            params![turn_id.to_string(), thread_id.to_string(), now_ms],
+        )?;
+        tx.execute(
+            "UPDATE threads SET status = 'running', last_activity_ms = MAX(last_activity_ms, ?2) WHERE thread_id = ?1",
+            params![thread_id.to_string(), now_ms],
+        )?;
+        let envelopes = append_in_tx(&tx, &self.redactor, events)?;
+        tx.commit()?;
+        Ok(envelopes)
     }
 
     /// 结束一个回合，并把 Thread 状态置为 idle。
@@ -847,23 +968,144 @@ impl Store {
         Ok(envelopes)
     }
 
+    /// Persist a provider event and all associated state changes in one transaction.
+    pub fn append_provider_event(
+        &mut self,
+        provider: &str,
+        mut item: NewEvent,
+        native: Option<NewNativeEvent>,
+    ) -> Result<EventEnvelope> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        validate_turn_ref(&tx, item.thread_id, item.turn_id)?;
+        self.redactor.redact_event(&mut item.event);
+        if let Some(record) = native {
+            if record.thread_id != item.thread_id || record.turn_id != item.turn_id {
+                return Err(StorageError::Corrupt("provider event native ownership mismatch".into()));
+            }
+            let mut raw = record.raw;
+            self.redactor.redact_json(&mut raw);
+            tx.execute(
+                "INSERT INTO native_events (thread_id, turn_id, provider, ts_ms, raw_json) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    record.thread_id.to_string(),
+                    record.turn_id.map(|t| t.to_string()),
+                    record.provider,
+                    record.ts_ms,
+                    serde_json::to_string(&raw)?
+                ],
+            )?;
+            item.event.native_ref = Some(tx.last_insert_rowid() as u64);
+        }
+        match &item.event.payload {
+            EventPayload::NativeSessionAssigned { native_session_id } => {
+                tx.execute("INSERT INTO native_sessions (thread_id, provider, native_session_id, created_ms) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(thread_id, native_session_id) DO NOTHING", params![item.thread_id.to_string(), provider, native_session_id.0, item.ts_ms])?;
+            }
+            EventPayload::PermissionRequest { request_id, tool, .. } => {
+                let turn_id = item
+                    .turn_id
+                    .ok_or_else(|| StorageError::Corrupt("permission request without turn".into()))?;
+                tx.execute("INSERT INTO permission_requests (request_id, thread_id, turn_id, tool, created_ms) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(request_id) DO NOTHING", params![request_id.to_string(), item.thread_id.to_string(), turn_id.to_string(), tool, item.ts_ms])?;
+                tx.execute(
+                    "UPDATE threads SET status = 'waiting_permission' WHERE thread_id = ?1",
+                    [item.thread_id.to_string()],
+                )?;
+            }
+            EventPayload::PermissionResolved { request_id, decision } => {
+                let turn = item
+                    .turn_id
+                    .ok_or_else(|| StorageError::Corrupt("permission resolution without turn".into()))?;
+                let decision = match decision {
+                    regia_protocol::event::PermissionDecision::Allow => "allow",
+                    regia_protocol::event::PermissionDecision::AllowForSession => "allow_for_session",
+                    regia_protocol::event::PermissionDecision::Deny => "deny",
+                };
+                let changed = tx.execute("UPDATE permission_requests SET decision = ?2, decided_ms = ?3 WHERE request_id = ?1 AND thread_id = ?4 AND turn_id = ?5 AND decision IS NULL", params![request_id.to_string(), decision, item.ts_ms, item.thread_id.to_string(), turn.to_string()])?;
+                if changed == 0 {
+                    let existing: Option<Option<String>> = tx.query_row("SELECT decision FROM permission_requests WHERE request_id = ?1 AND thread_id = ?2 AND turn_id = ?3", params![request_id.to_string(), item.thread_id.to_string(), turn.to_string()], |row| row.get(0)).optional()?;
+                    if existing.flatten().as_deref() != Some(decision) {
+                        return Err(StorageError::PermissionRequestNotFound(*request_id));
+                    }
+                }
+                tx.execute("UPDATE threads SET status = 'running' WHERE thread_id = ?1 AND status = 'waiting_permission' AND NOT EXISTS (SELECT 1 FROM permission_requests p JOIN turns t ON t.turn_id = p.turn_id WHERE p.thread_id = ?1 AND p.decision IS NULL AND t.status = 'running')", [item.thread_id.to_string()])?;
+            }
+            EventPayload::TurnEnd { outcome, reason } => {
+                let turn = item
+                    .turn_id
+                    .ok_or_else(|| StorageError::Corrupt("turn end without turn".into()))?;
+                let updated = tx.execute("UPDATE turns SET status = ?2, reason = ?3, ended_ms = ?4 WHERE turn_id = ?1 AND status = 'running'", params![turn.to_string(), TurnState::from_outcome(*outcome).as_str(), reason, item.ts_ms])?;
+                if updated == 0 {
+                    return Err(StorageError::TurnNotRunning(turn));
+                }
+                let status = if *outcome == TurnOutcome::Interrupted {
+                    "interrupted"
+                } else {
+                    "idle"
+                };
+                tx.execute(
+                    "UPDATE threads SET status = ?3, last_activity_ms = MAX(last_activity_ms, ?2) WHERE thread_id = ?1",
+                    params![item.thread_id.to_string(), item.ts_ms, status],
+                )?;
+            }
+            _ => {}
+        }
+        let envelope = append_in_tx(&tx, &self.redactor, vec![item])?.remove(0);
+        tx.commit()?;
+        Ok(envelope)
+    }
+
+    /// Atomically persist an error and fail its running turn, in that order.
+    pub fn fail_turn_with_error(
+        &mut self,
+        thread: ThreadId,
+        turn: TurnId,
+        ts_ms: i64,
+        code: &str,
+    ) -> Result<Vec<EventEnvelope>> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        validate_turn_ref(&tx, thread, Some(turn))?;
+        let updated = tx.execute(
+            "UPDATE turns SET status = 'failed', reason = ?2, ended_ms = ?3 WHERE turn_id = ?1 AND status = 'running'",
+            params![turn.to_string(), code, ts_ms],
+        )?;
+        if updated == 0 {
+            return Err(StorageError::TurnNotRunning(turn));
+        }
+        tx.execute(
+            "UPDATE threads SET status = 'idle', last_activity_ms = MAX(last_activity_ms, ?2) WHERE thread_id = ?1",
+            params![thread.to_string(), ts_ms],
+        )?;
+        let events = append_in_tx(
+            &tx,
+            &self.redactor,
+            vec![
+                NewEvent::new(
+                    thread,
+                    Some(turn),
+                    ts_ms,
+                    EventPayload::Error {
+                        code: code.into(),
+                        detail: None,
+                    },
+                ),
+                NewEvent::new(
+                    thread,
+                    Some(turn),
+                    ts_ms,
+                    EventPayload::TurnEnd {
+                        outcome: TurnOutcome::Failed,
+                        reason: Some(code.into()),
+                    },
+                ),
+            ],
+        )?;
+        tx.commit()?;
+        Ok(events)
+    }
+
     /// 已分配的最大 `host_seq`。取持久化高水位而非事件表的最大值：
     /// 删除 Thread 后游标仍不回退，重连客户端不会漏事件。
     pub fn last_host_seq(&self) -> Result<u64> {
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT value FROM meta WHERE key = ?1",
-                [HOST_SEQ_HIGH_WATER_KEY],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?
-            .map(|raw| {
-                raw.parse::<u64>()
-                    .map_err(|e| StorageError::Corrupt(format!("meta.{HOST_SEQ_HIGH_WATER_KEY} = {raw:?}: {e}")))
-            })
-            .transpose()?
-            .unwrap_or(0))
+        ReadStore::new(&self.conn).last_host_seq()
     }
 
     /// 分页查询的 SQLite 执行计划，用于确认走索引区间而非全表扫描。
@@ -897,34 +1139,14 @@ impl Store {
     /// 游标超出存储可表示范围（> [`SQLITE_MAX_SEQ`]）时视为已到末尾，返回空页，
     /// 而不是让 SQLite 参数绑定失败。
     pub fn events_after(&self, after_host_seq: u64, limit: u32) -> Result<Vec<EventEnvelope>> {
-        let Some(cursor) = bindable_seq(after_host_seq) else {
-            return Ok(Vec::new());
-        };
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT host_seq, thread_id, thread_seq, turn_id, ts_ms, event_json FROM events
-             WHERE host_seq > ?1 ORDER BY host_seq LIMIT ?2",
-        )?;
-        let rows = stmt.query_map(params![cursor, i64::from(limit)], row_to_envelope)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        ReadStore::new(&self.conn).events_after(after_host_seq, limit)
     }
 
     /// 按 `thread_seq >= from_seq` 分页读取某个 Thread 的事件。只读取请求的窗口。
     ///
     /// 游标超出存储可表示范围（> [`SQLITE_MAX_SEQ`]）时返回空页且 `has_more = false`。
     pub fn thread_events(&self, thread_id: ThreadId, from_seq: u64, limit: u32) -> Result<EventsPage> {
-        let Some(cursor) = bindable_seq(from_seq) else {
-            return Ok(EventsPage {
-                events: Vec::new(),
-                has_more: false,
-            });
-        };
-        let fetch = i64::from(limit).saturating_add(1);
-        let mut stmt = self.conn.prepare_cached(THREAD_EVENTS_SQL)?;
-        let rows = stmt.query_map(params![thread_id.to_string(), cursor, fetch], row_to_envelope)?;
-        let mut events = rows.collect::<rusqlite::Result<Vec<_>>>()?;
-        let has_more = events.len() > limit as usize;
-        events.truncate(limit as usize);
-        Ok(EventsPage { events, has_more })
+        ReadStore::new(&self.conn).thread_events(thread_id, from_seq, limit)
     }
 
     // ---- native events ----
@@ -974,6 +1196,65 @@ impl Store {
     }
 
     // ---- 幂等命令 ----
+
+    /// Reserve before any external side effect. A pending entry is never retried automatically.
+    pub fn reserve_command(&mut self, command_id: &str, method: &str, now_ms: i64) -> Result<CommandReservation> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let stored: Option<(String, String)> = tx
+            .query_row(
+                "SELECT method, result_json FROM commands WHERE command_id = ?1",
+                [command_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((stored_method, raw)) = stored {
+            if stored_method != method {
+                return Err(StorageError::CommandIdConflict {
+                    command_id: command_id.to_owned(),
+                    requested: method.to_owned(),
+                    stored: stored_method,
+                });
+            }
+            if raw == COMMAND_PENDING {
+                return Ok(CommandReservation::Pending);
+            }
+            return Ok(CommandReservation::Completed(serde_json::from_str(&raw)?));
+        }
+        tx.execute(
+            "INSERT INTO commands (command_id, method, result_json, created_ms) VALUES (?1, ?2, ?3, ?4)",
+            params![command_id, method, COMMAND_PENDING, now_ms],
+        )?;
+        tx.commit()?;
+        Ok(CommandReservation::Reserved)
+    }
+
+    /// Complete a reservation and return the actual redacted value that will be replayed.
+    pub fn complete_command(&mut self, command_id: &str, method: &str, result: &Value) -> Result<Value> {
+        let mut value = result.clone();
+        self.redactor.redact_json(&mut value);
+        if value == serde_json::from_str::<Value>(COMMAND_PENDING)? {
+            return Err(StorageError::Corrupt("reserved command result".into()));
+        }
+        let changed = self.conn.execute(
+            "UPDATE commands SET result_json = ?3 WHERE command_id = ?1 AND method = ?2 AND result_json = ?4",
+            params![command_id, method, value.to_string(), COMMAND_PENDING],
+        )?;
+        if changed != 1 {
+            return Err(StorageError::Corrupt(
+                "command reservation missing or already completed".into(),
+            ));
+        }
+        Ok(value)
+    }
+
+    /// Release only after the caller has proved that no side effect occurred.
+    pub fn release_command(&mut self, command_id: &str, method: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM commands WHERE command_id = ?1 AND method = ?2 AND result_json = ?3",
+            params![command_id, method, COMMAND_PENDING],
+        )?;
+        Ok(())
+    }
 
     /// 已记录的首次结果。
     pub fn command_result(&self, command_id: &str) -> Result<Option<Value>> {

@@ -33,6 +33,7 @@ pub mod contract;
 mod error;
 mod event;
 pub mod fake;
+mod process;
 mod session;
 mod stream;
 

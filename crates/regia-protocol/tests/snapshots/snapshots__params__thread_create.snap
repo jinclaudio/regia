@@ -1,10 +1,10 @@
 ---
 source: crates/regia-protocol/tests/snapshots.rs
-expression: "ThreadCreateParams\n{\n    command_id: command(), provider: \"claude_code\".into(), cwd:\n    \"/home/user/project\".into(), title: Some(\"demo\".into()),\n}"
+expression: "ThreadCreateParams\n{\n    command_id: command(), provider: \"claude-code\".into(), cwd:\n    \"/home/user/project\".into(), title: Some(\"demo\".into()),\n}"
 ---
 {
   "command_id": "01930000-0000-7000-8000-000000000003",
-  "provider": "claude_code",
+  "provider": "claude-code",
   "cwd": "/home/user/project",
   "title": "demo"
 }

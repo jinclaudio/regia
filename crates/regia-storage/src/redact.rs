@@ -155,10 +155,8 @@ impl Redactor {
                     *raw = map;
                 }
             }
-            EventPayload::TurnStarted
-            | EventPayload::PermissionResolved { .. }
-            | EventPayload::Usage { .. }
-            | EventPayload::NativeSessionAssigned { .. } => {}
+            EventPayload::NativeSessionAssigned { native_session_id } => self.redact_str(&mut native_session_id.0),
+            EventPayload::TurnStarted | EventPayload::PermissionResolved { .. } | EventPayload::Usage { .. } => {}
         }
     }
 }

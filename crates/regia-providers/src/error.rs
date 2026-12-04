@@ -18,6 +18,9 @@ pub enum ProviderError {
     /// 某回合正在进行，且不能开始新回合。
     #[error("turn {turn_id} is in progress")]
     TurnInProgress { turn_id: TurnId },
+    /// Provider reports an active turn without revealing its local identifier.
+    #[error("provider reports a turn in progress")]
+    TurnInProgressUnknown,
     /// 会话空闲，没有可取消的回合。
     #[error("no active turn")]
     NoActiveTurn,
@@ -68,7 +71,7 @@ impl ProviderError {
     pub fn kind(&self) -> ErrorKind {
         match self {
             ProviderError::Unsupported { .. } | ProviderError::UnsupportedWithReason { .. } => ErrorKind::Unsupported,
-            ProviderError::TurnInProgress { .. } => ErrorKind::TurnInProgress,
+            ProviderError::TurnInProgress { .. } | ProviderError::TurnInProgressUnknown => ErrorKind::TurnInProgress,
             ProviderError::NoActiveTurn => ErrorKind::NoActiveTurn,
             ProviderError::TurnMismatch { .. } => ErrorKind::TurnMismatch,
             ProviderError::TurnNotRunning { .. } => ErrorKind::TurnNotRunning,
@@ -114,7 +117,9 @@ impl From<ProviderError> for regia_protocol::ProtocolError {
             | ProviderError::Crashed { detail: Some(detail) } => {
                 out = out.detail(detail.clone());
             }
-            ProviderError::NoActiveTurn | ProviderError::Crashed { detail: None } => {}
+            ProviderError::TurnInProgressUnknown
+            | ProviderError::NoActiveTurn
+            | ProviderError::Crashed { detail: None } => {}
         }
         out
     }

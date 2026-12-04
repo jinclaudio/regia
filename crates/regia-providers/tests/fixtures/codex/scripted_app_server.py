@@ -294,12 +294,17 @@ class Server:
                         "model": "scripted-model",
                         "modelProvider": "scripted",
                         "cliVersion": "0.169.0",
+                        "turns": self.script.get("resumeTurns", []) if method == "thread/resume" and not params.get("excludeTurns") else [],
                     }
                 },
             )
             notify("thread/started", {"thread": {"id": self.thread_id, "status": {"type": "idle"}}})
             return
         if method == "turn/start":
+            if getattr(self, "active_turn_id", None) is not None:
+                self.last_steer = prompt_text(params)
+                respond(request_id, {"turn": {"id": self.active_turn_id, "status": "inProgress", "items": []}})
+                return
             self.run_turn(request_id, params)
             return
         if method == "turn/interrupt":
@@ -316,8 +321,16 @@ class Server:
     def run_turn(self, request_id, params):
         prompt = prompt_text(params)
         turn = pick_turn(self.turns, prompt) or {}
+        if turn.get("start_error"):
+            error = turn["start_error"]
+            if isinstance(error, dict):
+                fail(request_id, error["code"], error["message"])
+            else:
+                fail(request_id, -32000, "scripted turn start failure")
+            return
         self.turn_seq += 1
         turn_id = turn.get("turnId") or f"turn-{self.turn_seq}"
+        self.active_turn_id = turn_id
         self.interrupted = False
         self.exit_code = None
         self.last_steer = None
@@ -355,6 +368,7 @@ class Server:
         if self.exit_code is not None:
             return
         self.finish_turn(turn, turn_id)
+        self.active_turn_id = None
 
     def finish_turn(self, turn, turn_id):
         if self.interrupted:

@@ -12,10 +12,19 @@ path = "src/main.rs"
 [dependencies]
 regia-protocol.workspace = true
 regia-core.workspace = true
+regia-providers.workspace = true
+regia-storage.workspace = true
 anyhow.workspace = true
 tokio.workspace = true
+tokio-util = { version = "0.7", features = ["rt"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
+serde_json.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+rustix = { version = "1", features = ["process"] }
 
 [lints]
 workspace = true
