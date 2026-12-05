@@ -200,6 +200,24 @@ async fn run() -> Result<()> {
             }
             call(&client, methods::THREAD_CREATE, json!({"command_id":command,"provider":provider.context("missing --provider")?,"cwd":cwd,"title":title,"model":model,"effort":effort,"permission_mode":permission_mode}), json_mode).await?;
         }
+        ["thread", "rename", id, title] => {
+            call(
+                &client,
+                methods::THREAD_RENAME,
+                json!({"command_id":command,"thread_id":ThreadId(Uuid::parse_str(id)?),"title":title}),
+                json_mode,
+            )
+            .await?
+        }
+        ["thread", "archive", id] => {
+            call(
+                &client,
+                methods::THREAD_ARCHIVE,
+                json!({"command_id":command,"thread_id":ThreadId(Uuid::parse_str(id)?)}),
+                json_mode,
+            )
+            .await?
+        }
         ["thread", "list"] => call(&client, methods::THREAD_LIST, json!({}), json_mode).await?,
         ["thread", "show", id] => {
             call(

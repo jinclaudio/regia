@@ -35,6 +35,19 @@ pub enum UiCommand {
         effort: Option<String>,
         permission_mode: Option<String>,
     },
+    RenameThread {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        title: String,
+    },
+    ArchiveThread {
+        command_id: CommandId,
+        thread_id: ThreadId,
+    },
+    RefreshAutoTitle,
+    SetAutoTitle {
+        enabled: bool,
+    },
     SendMessage {
         command_id: CommandId,
         thread_id: ThreadId,
@@ -72,6 +85,8 @@ impl UiCommand {
     pub fn command_id(&self) -> Option<CommandId> {
         match self {
             Self::CreateThread { command_id, .. }
+            | Self::RenameThread { command_id, .. }
+            | Self::ArchiveThread { command_id, .. }
             | Self::SendMessage { command_id, .. }
             | Self::CancelTurn { command_id, .. }
             | Self::RespondPermission { command_id, .. } => Some(*command_id),
@@ -91,6 +106,7 @@ pub enum UiEvent {
     Threads(Vec<regia_protocol::methods::ThreadInfo>),
     ThreadCreated(regia_protocol::methods::ThreadInfo),
     ThreadRefreshed(regia_protocol::methods::ThreadInfo),
+    AutoTitleSettings(bool),
     Providers(Vec<ProviderInfo>),
     Workspaces(Vec<regia_protocol::methods::WorkspaceInfo>),
     ThreadSent {
@@ -218,6 +234,7 @@ pub struct AppState {
     pub view: ViewModel,
     pub i18n: I18n,
     pub hello: Option<HelloResult>,
+    pub auto_title_enabled: Option<bool>,
     pub providers: Vec<ProviderInfo>,
     pub workspaces: Vec<regia_protocol::methods::WorkspaceInfo>,
     pub collapsed_workspaces: HashSet<regia_protocol::ids::WorkspaceId>,
@@ -231,6 +248,7 @@ pub struct AppState {
     /// 新会话使用的 Provider 与目录。
     pub draft_provider: String,
     pub draft_cwd: String,
+    pub draft_active: bool,
     /// 提示（例如 `turn_in_progress`）：不是错误，只提醒。
     pub notice: Option<ProtocolError>,
     pub commands: mpsc::UnboundedSender<UiCommand>,
@@ -263,6 +281,7 @@ impl AppState {
             view: ViewModel::new(),
             i18n: I18n::default(),
             hello: None,
+            auto_title_enabled: None,
             providers: Vec::new(),
             workspaces: Vec::new(),
             collapsed_workspaces: HashSet::new(),
@@ -274,6 +293,7 @@ impl AppState {
             last_error: None,
             draft_provider: "claude_code".into(),
             draft_cwd: cwd,
+            draft_active: false,
             notice: None,
             commands,
             pending_renders: Vec::new(),
@@ -458,6 +478,12 @@ impl AppState {
                 true
             }
             Notification::Event(envelope) => {
+                if matches!(
+                    envelope.event.payload,
+                    regia_protocol::event::EventPayload::ThreadUpdated { .. }
+                ) {
+                    let _ = self.commands.send(UiCommand::RefreshThreads);
+                }
                 let replaying = self
                     .view
                     .thread(envelope.thread_id)
@@ -988,6 +1014,9 @@ impl AppState {
                         .or_insert_with(|| (thread.model.clone(), thread.effort.clone()));
                 }
                 self.view.set_threads(threads);
+                if self.draft_active {
+                    self.view.select(None);
+                }
                 if let Some(thread_id) = self.view.selected() {
                     // A previous initial history read may have failed while offline.
                     // request_history is a no-op when history is loaded or in flight.
@@ -1017,6 +1046,10 @@ impl AppState {
             }
             UiEvent::Workspaces(workspaces) => {
                 self.workspaces = workspaces;
+                true
+            }
+            UiEvent::AutoTitleSettings(enabled) => {
+                self.auto_title_enabled = Some(enabled);
                 true
             }
             UiEvent::Providers(providers) => {
@@ -1322,6 +1355,56 @@ async fn refresh_providers(backend: &Arc<dyn Backend>, send: &impl Fn(UiEvent)) 
 
 async fn handle_command(backend: &Arc<dyn Backend>, command: UiCommand, send: &impl Fn(UiEvent)) {
     match command {
+        UiCommand::RefreshAutoTitle => {
+            if let Ok(result) = backend.auto_title_settings().await {
+                send(UiEvent::AutoTitleSettings(result.enabled));
+            }
+        }
+        UiCommand::SetAutoTitle { enabled } => match backend.set_auto_title(enabled).await {
+            Ok(result) => send(UiEvent::AutoTitleSettings(result.enabled)),
+            Err(error) => send(UiEvent::ActionFailed {
+                hint: "auto_title",
+                error,
+            }),
+        },
+        UiCommand::RenameThread {
+            command_id,
+            thread_id,
+            title,
+        } => {
+            let command = UiCommand::RenameThread {
+                command_id,
+                thread_id,
+                title: title.clone(),
+            };
+            match backend
+                .rename_thread(regia_protocol::methods::ThreadRenameParams {
+                    command_id,
+                    thread_id,
+                    title,
+                })
+                .await
+            {
+                Ok(()) => {
+                    send(UiEvent::CommandCompleted { command_id });
+                    refresh_threads(backend, send).await;
+                }
+                Err(error) => send(UiEvent::CommandFailed { command, error }),
+            }
+        }
+        UiCommand::ArchiveThread { command_id, thread_id } => {
+            let command = UiCommand::ArchiveThread { command_id, thread_id };
+            match backend
+                .archive_thread(regia_protocol::methods::ThreadArchiveParams { command_id, thread_id })
+                .await
+            {
+                Ok(()) => {
+                    send(UiEvent::CommandCompleted { command_id });
+                    refresh_threads(backend, send).await;
+                }
+                Err(error) => send(UiEvent::CommandFailed { command, error }),
+            }
+        }
         UiCommand::RefreshWorkspaces => refresh_workspaces(backend, send).await,
         UiCommand::CreateWorkspace { path } => {
             match backend

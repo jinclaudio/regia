@@ -354,6 +354,37 @@ impl Backend for RealBackend {
     async fn create_thread(&self, p: ThreadCreateParams) -> Result<ThreadCreateResult, CommandError> {
         self.client.request(THREAD_CREATE, &p).await.map_err(command_error)
     }
+    async fn rename_thread(&self, params: regia_protocol::methods::ThreadRenameParams) -> Result<(), CommandError> {
+        let _: serde_json::Value = self
+            .client
+            .request(regia_protocol::methods::THREAD_RENAME, &params)
+            .await
+            .map_err(command_error)?;
+        Ok(())
+    }
+    async fn archive_thread(&self, params: regia_protocol::methods::ThreadArchiveParams) -> Result<(), CommandError> {
+        let _: serde_json::Value = self
+            .client
+            .request(regia_protocol::methods::THREAD_ARCHIVE, &params)
+            .await
+            .map_err(command_error)?;
+        Ok(())
+    }
+    async fn auto_title_settings(&self) -> Result<regia_protocol::methods::AutoTitleSettings, ProtocolError> {
+        self.client
+            .request(regia_protocol::methods::SETTINGS_GET, &serde_json::json!({}))
+            .await
+            .map_err(protocol_error)
+    }
+    async fn set_auto_title(&self, enabled: bool) -> Result<regia_protocol::methods::AutoTitleSettings, ProtocolError> {
+        self.client
+            .request(
+                regia_protocol::methods::SETTINGS_AUTO_TITLE,
+                &regia_protocol::methods::AutoTitleSettings { enabled },
+            )
+            .await
+            .map_err(protocol_error)
+    }
     async fn list_threads(&self) -> Result<ThreadListResult, ProtocolError> {
         self.client
             .request(THREAD_LIST, &serde_json::json!({}))

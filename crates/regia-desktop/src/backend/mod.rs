@@ -147,6 +147,26 @@ pub trait Backend: Send + Sync + 'static {
 
     async fn create_thread(&self, params: ThreadCreateParams) -> Result<ThreadCreateResult, CommandError>;
 
+    async fn rename_thread(&self, _params: regia_protocol::methods::ThreadRenameParams) -> Result<(), CommandError> {
+        Err(CommandError::from(ProtocolError::new(
+            regia_protocol::ErrorKind::MethodNotFound,
+        )))
+    }
+    async fn archive_thread(&self, _params: regia_protocol::methods::ThreadArchiveParams) -> Result<(), CommandError> {
+        Err(CommandError::from(ProtocolError::new(
+            regia_protocol::ErrorKind::MethodNotFound,
+        )))
+    }
+    async fn auto_title_settings(&self) -> Result<regia_protocol::methods::AutoTitleSettings, ProtocolError> {
+        Err(ProtocolError::new(regia_protocol::ErrorKind::MethodNotFound))
+    }
+    async fn set_auto_title(
+        &self,
+        _enabled: bool,
+    ) -> Result<regia_protocol::methods::AutoTitleSettings, ProtocolError> {
+        Err(ProtocolError::new(regia_protocol::ErrorKind::MethodNotFound))
+    }
+
     async fn list_threads(&self) -> Result<ThreadListResult, ProtocolError>;
 
     async fn get_thread(&self, params: ThreadRef) -> Result<ThreadInfo, ProtocolError>;

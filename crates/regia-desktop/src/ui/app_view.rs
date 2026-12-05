@@ -64,6 +64,36 @@ fn provider_name(provider: &str) -> String {
     }
 }
 
+fn resolve_model<'a>(
+    provider: &str,
+    models: &'a [regia_protocol::methods::ProviderModel],
+    id: &str,
+) -> Option<&'a regia_protocol::methods::ProviderModel> {
+    if let Some(model) = models.iter().find(|model| model.id == id) {
+        return Some(model);
+    }
+    if !matches!(provider, "claude-code" | "claude_code") {
+        return None;
+    }
+    let (family, long) = (id.trim_end_matches("[1m]"), id.ends_with("[1m]"));
+    if !matches!(family, "opus" | "sonnet" | "fable" | "haiku") {
+        return None;
+    }
+    let prefix = format!("claude-{family}-");
+    models
+        .iter()
+        .filter(|model| !model.hidden && model.id.starts_with(&prefix) && model.id.ends_with("[1m]") == long)
+        .max_by_key(|model| {
+            model
+                .id
+                .trim_end_matches("[1m]")
+                .trim_start_matches(&prefix)
+                .split('-')
+                .filter_map(|part| part.parse::<u32>().ok())
+                .collect::<Vec<_>>()
+        })
+}
+
 fn permission_text_keys(id: &str) -> (&'static str, &'static str) {
     match id {
         "default" => ("permission-default", "permission-default-desc"),
@@ -95,9 +125,12 @@ struct ShellKey {
     rows: Vec<sidebar::ThreadRow>,
     workspaces: Vec<regia_protocol::methods::WorkspaceInfo>,
     workspace_support: bool,
+    auto_title_enabled: Option<bool>,
     agent_support: bool,
     providers: Vec<regia_protocol::methods::ProviderInfo>,
     selected: Option<ThreadId>,
+    renaming: Option<ThreadId>,
+    draft_cwd: Option<String>,
     connection: crate::backend::ConnectionState,
     language: Language,
     busy: bool,
@@ -122,12 +155,16 @@ pub struct AppView {
     state: AppState,
     chat: Entity<ChatRows>,
     composer: Entity<Composer>,
+    rename_input: Entity<InputState>,
+    renaming: Option<ThreadId>,
     model_search: Entity<InputState>,
     model_picker_open: bool,
     model_picker_provider: String,
     model_picker_cursor: usize,
     model_picker_legacy_open: bool,
     pending_send: HashMap<ThreadId, PendingSend>,
+    pending_create: Option<PendingCreate>,
+    draft_revision: u64,
     focus_handle: FocusHandle,
     key: ShellKey,
     /// driver 线程句柄：进程结束时随进程退出，这里保留以显式表达所有权。
@@ -140,6 +177,15 @@ pub struct AppView {
     _ui_task: Task<()>,
     _present_task: Task<()>,
     _subscriptions: Vec<Subscription>,
+}
+
+struct PendingCreate {
+    command_id: CommandId,
+    revision: u64,
+    text: String,
+    model: Option<String>,
+    effort: Option<String>,
+    permission_mode: Option<String>,
 }
 
 struct PendingSend {
@@ -197,10 +243,16 @@ impl AppView {
 
         let chat = cx.new(ChatRows::new);
         let composer = cx.new(|cx| Composer::new(window, cx));
+        let rename_input = cx.new(|cx| InputState::new(window, cx));
         let model_search = cx.new(|cx| InputState::new(window, cx).placeholder(state.text("model-picker-search")));
         i18n_plug::update_placeholder(&composer, &state, window, cx);
 
         let mut subscriptions = Vec::new();
+        subscriptions.push(cx.subscribe_in(&rename_input, window, |this, _, event, _, cx| {
+            if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                this.finish_rename(cx);
+            }
+        }));
         subscriptions.push(
             cx.subscribe_in(&model_search, window, |this, input, event, window, cx| match event {
                 InputEvent::Change => {
@@ -298,20 +350,27 @@ impl AppView {
             state,
             chat,
             composer,
+            rename_input,
+            renaming: None,
             model_search,
             model_picker_open: false,
             model_picker_provider: String::new(),
             model_picker_cursor: 0,
             model_picker_legacy_open: false,
             pending_send: HashMap::new(),
+            pending_create: None,
+            draft_revision: 0,
             focus_handle: cx.focus_handle(),
             key: ShellKey {
                 rows: Vec::new(),
                 workspaces: Vec::new(),
                 workspace_support: false,
+                auto_title_enabled: None,
                 agent_support: false,
                 providers: Vec::new(),
                 selected: None,
+                renaming: None,
+                draft_cwd: None,
                 connection: crate::backend::ConnectionState::Connecting,
                 language: Language::En,
                 busy: false,
@@ -358,6 +417,53 @@ impl AppView {
 
     /// 后端推送到达：应用到视图模型，再同步渲染实体。
     fn apply_ui_event(&mut self, event: UiEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if let UiEvent::ThreadCreated(info) = &event
+            && let Some(pending) = self.pending_create.take()
+        {
+            let thread_id = info.thread_id;
+            let previous = self.state.view.selected();
+            let current_draft = self.state.draft_active && self.draft_revision == pending.revision;
+            self.state.apply_ui_event(event);
+            if current_draft {
+                self.state.draft_active = false;
+            } else {
+                self.state.view.select(previous);
+            }
+            let command_id = CommandId::new();
+            if self.state.dispatch_command(UiCommand::SendMessage {
+                command_id,
+                thread_id,
+                text: pending.text.clone(),
+                model: pending.model,
+                effort: pending.effort,
+                permission_mode: pending.permission_mode,
+            }) {
+                self.pending_send.insert(
+                    thread_id,
+                    PendingSend {
+                        thread_id,
+                        text: pending.text,
+                        command_id,
+                        waiting: true,
+                    },
+                );
+            }
+            self.refresh(cx);
+            cx.notify();
+            return;
+        }
+        if let UiEvent::CommandFailed {
+            command: UiCommand::CreateThread { command_id, .. },
+            error,
+        } = &event
+            && self
+                .pending_create
+                .as_ref()
+                .is_some_and(|pending| pending.command_id == *command_id)
+            && !error.retryable()
+        {
+            self.pending_create = None;
+        }
         if let UiEvent::ThreadSent {
             thread_id, command_id, ..
         } = &event
@@ -403,7 +509,22 @@ impl AppView {
                 self.pending_send.remove(thread_id);
             }
         }
+        let previous_selection = self.state.view.selected();
         self.state.apply_ui_event(event);
+        if !self.state.draft_active
+            && self.state.view.selected() != previous_selection
+            && let Some(thread) = self.state.selected_thread()
+        {
+            let id = thread.info.thread_id;
+            let provider = thread.info.provider.clone();
+            let cwd = thread.info.cwd.clone();
+            self.state.draft_provider = provider;
+            self.state.draft_cwd = cwd;
+            let (model, effort) = self.state.agent_options.get(&id).cloned().unwrap_or_default();
+            self.state.draft_model = model;
+            self.state.draft_effort = effort;
+            self.state.draft_permission_mode = self.state.permission_modes.get(&id).cloned().flatten();
+        }
         let changed = self.refresh_impl(cx, true);
         if changed {
             cx.notify();
@@ -433,12 +554,13 @@ impl AppView {
             .selected_thread()
             .map(|thread| thread.is_busy())
             .unwrap_or(false);
-        let has_thread = self.state.selected_thread().is_some();
+        let has_thread = self.state.selected_thread().is_some() || self.state.draft_active;
         let empty = self.composer.read(cx).is_empty(cx);
         let pending = self.state.view.selected().and_then(|id| self.pending_send.get(&id));
         let retry_matches =
             pending.is_none_or(|pending| !pending.waiting && pending.text == self.composer.read(cx).value(cx));
         let can_send = retry_matches
+            && self.pending_create.is_none()
             && self.state.connection().is_online()
             && composer::send_enabled(busy && pending.is_none(), has_thread, empty);
         self.composer
@@ -452,6 +574,7 @@ impl AppView {
                 .hello
                 .as_ref()
                 .is_some_and(|hello| hello.capabilities.iter().any(|c| c == "workspaces")),
+            auto_title_enabled: self.state.auto_title_enabled,
             agent_support: self
                 .state
                 .hello
@@ -459,6 +582,8 @@ impl AppView {
                 .is_some_and(|hello| hello.capabilities.iter().any(|c| c == "agent_selection")),
             providers: self.state.providers.clone(),
             selected: self.state.view.selected(),
+            renaming: self.renaming,
+            draft_cwd: self.state.draft_active.then(|| self.state.draft_cwd.clone()),
             connection: self.state.connection(),
             language: self.state.language(),
             busy,
@@ -556,17 +681,27 @@ impl AppView {
     }
 
     pub fn create_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let provider = self.state.draft_provider.clone();
-        let cwd = self.state.draft_cwd.clone();
-        let _ = self.state.dispatch_command(UiCommand::CreateThread {
-            command_id: CommandId::new(),
-            provider,
-            cwd,
-            title: None,
-            model: self.state.draft_model.clone(),
-            effort: self.state.draft_effort.clone(),
-            permission_mode: self.state.draft_permission_mode.clone(),
-        });
+        if let Some(thread) = self.state.selected_thread() {
+            self.state.draft_cwd = thread.info.cwd.clone();
+        }
+        self.enter_draft(window, cx);
+    }
+
+    fn enter_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(workspace) = self
+            .state
+            .workspaces
+            .iter()
+            .find(|workspace| workspace.path == self.state.draft_cwd)
+        {
+            self.state.collapsed_workspaces.remove(&workspace.workspace_id);
+        }
+        self.draft_revision = self.draft_revision.wrapping_add(1);
+        self.state.draft_active = true;
+        self.state.view.select(None);
+        self.state.discard_pending_renders();
+        self.refresh(cx);
+        cx.notify();
         self.focus_composer(window, cx);
     }
 
@@ -574,8 +709,11 @@ impl AppView {
         if !self.state.view.select(Some(thread_id)) {
             return;
         }
+        self.state.draft_active = false;
+        self.draft_revision = self.draft_revision.wrapping_add(1);
         self.state.discard_pending_renders();
         if let Some(thread) = self.state.view.thread(thread_id) {
+            self.state.draft_cwd = thread.info.cwd.clone();
             self.state.draft_provider = thread.info.provider.clone();
             let options = self
                 .state
@@ -603,12 +741,24 @@ impl AppView {
         self.composer.update(cx, |composer, cx| composer.focus(window, cx));
     }
 
+    pub fn set_auto_title(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let _ = self.state.commands.send(UiCommand::SetAutoTitle { enabled });
+        cx.notify();
+    }
+
     pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let _ = self.state.commands.send(UiCommand::RefreshAutoTitle);
         settings::open_window_sheet(window, cx.entity(), cx);
     }
 
     /// Esc / 关闭动作：先关浮层，没有浮层时停止回合。
     pub fn dismiss_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.renaming.take().is_some() {
+            self.focus_composer(window, cx);
+            self.refresh(cx);
+            cx.notify();
+            return;
+        }
         if self.model_picker_open {
             self.model_picker_open = false;
             self.focus_composer(window, cx);
@@ -648,6 +798,71 @@ impl AppView {
             .update(cx, |input, cx| input.set_placeholder(placeholder, window, cx));
         self.refresh(cx);
         cx.notify();
+    }
+
+    fn begin_rename(&mut self, thread_id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
+        let title = self
+            .state
+            .view
+            .thread(thread_id)
+            .and_then(|thread| thread.info.title.clone())
+            .unwrap_or_default();
+        self.renaming = Some(thread_id);
+        self.rename_input.update(cx, |input, cx| {
+            input.set_value(title, window, cx);
+            input.focus(window, cx);
+            input.select_all(window, cx);
+        });
+        self.refresh(cx);
+        cx.notify();
+    }
+
+    fn finish_rename(&mut self, cx: &mut Context<Self>) {
+        let Some(thread_id) = self.renaming else { return };
+        let title = self.rename_input.read(cx).value().trim().to_owned();
+        if title.is_empty() {
+            return;
+        }
+        self.renaming = None;
+        let _ = self.state.dispatch_command(UiCommand::RenameThread {
+            command_id: CommandId::new(),
+            thread_id,
+            title,
+        });
+        self.refresh(cx);
+        cx.notify();
+    }
+
+    fn confirm_archive(&mut self, thread_id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
+        let title = self.state.text("thread-archive-confirm");
+        let confirm = self.state.text("thread-archive-confirm-action");
+        let cancel = self.state.text("agent-cancel");
+        let view = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let view = view.clone();
+            dialog.title(title.clone()).footer(
+                DialogFooter::new()
+                    .child(
+                        Button::new("archive-cancel")
+                            .ghost()
+                            .label(cancel.clone())
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(Button::new("archive-confirm").danger().label(confirm.clone()).on_click(
+                        move |_, window, cx| {
+                            if let Some(view) = view.upgrade() {
+                                view.update(cx, |view, _| {
+                                    let _ = view.state.dispatch_command(UiCommand::ArchiveThread {
+                                        command_id: CommandId::new(),
+                                        thread_id,
+                                    });
+                                });
+                            }
+                            window.close_dialog(cx);
+                        },
+                    )),
+            )
+        });
     }
 
     /// 发送输入框内容；成功后清空。忙碌时不发送。
@@ -863,11 +1078,14 @@ impl AppView {
             }
             let disabled = active_provider.as_ref().is_some_and(|active| active != &provider);
             let chosen = self.state.draft_provider == provider
-                && self
-                    .state
-                    .draft_model
-                    .as_deref()
-                    .map_or(model.is_default, |id| id == model.id);
+                && self.state.draft_model.as_deref().map_or(model.is_default, |id| {
+                    self.state
+                        .providers
+                        .iter()
+                        .find(|item| item.id == provider)
+                        .and_then(|item| resolve_model(&provider, &item.models, id))
+                        .is_some_and(|resolved| resolved.id == model.id)
+                });
             let cursor_selected = cursor.is_some_and(|(cursor_provider, cursor_model)| {
                 cursor_provider == &provider && cursor_model.id == model.id
             });
@@ -880,6 +1098,7 @@ impl AppView {
                 .ghost()
                 .label("")
                 .accessibility_label(label.clone())
+                .toggled(chosen)
                 .h(px(48.))
                 .w_full()
                 .disabled(disabled)
@@ -1079,9 +1298,7 @@ impl AppView {
             .0
             .as_ref()
             .map(|id| {
-                models
-                    .iter()
-                    .find(|model| &model.id == id)
+                resolve_model(&provider_id, &models, id)
                     .and_then(|model| model.display_name.clone())
                     .unwrap_or_else(|| id.clone())
             })
@@ -1096,9 +1313,10 @@ impl AppView {
             "agent-effort-value",
             &[("effort", options.1.clone().unwrap_or(default_label))],
         );
-        let effort_model = models
-            .iter()
-            .find(|m| Some(&m.id) == options.0.as_ref())
+        let effort_model = options
+            .0
+            .as_deref()
+            .and_then(|id| resolve_model(&provider_id, &models, id))
             .or_else(|| models.iter().find(|m| m.is_default))
             .or_else(|| models.first());
         let default_effort = effort_model.and_then(|m| m.default_effort.clone());
@@ -1152,7 +1370,8 @@ impl AppView {
         let confirm_action = self.state.text("permission-confirm-action");
         let cancel_label = self.state.text("agent-cancel");
         let danger_color = cx.theme().danger;
-        let locked = selected_thread.is_some_and(|id| self.pending_send.contains_key(&id));
+        let locked =
+            self.pending_create.is_some() || selected_thread.is_some_and(|id| self.pending_send.contains_key(&id));
         h_flex()
             .gap_1()
             .items_center()
@@ -1255,6 +1474,40 @@ impl AppView {
         if !self.state.connection().is_online() {
             return;
         }
+        if self.state.draft_active {
+            if self.pending_create.is_some() {
+                return;
+            }
+            let text = self.composer.read(cx).value(cx);
+            if text.trim().is_empty() {
+                return;
+            }
+            let command_id = CommandId::new();
+            let model = self.state.draft_model.clone();
+            let effort = self.state.draft_effort.clone();
+            let permission_mode = self.state.draft_permission_mode.clone();
+            if self.state.dispatch_command(UiCommand::CreateThread {
+                command_id,
+                provider: self.state.draft_provider.clone(),
+                cwd: self.state.draft_cwd.clone(),
+                title: None,
+                model: model.clone(),
+                effort: effort.clone(),
+                permission_mode: permission_mode.clone(),
+            }) {
+                self.pending_create = Some(PendingCreate {
+                    command_id,
+                    revision: self.draft_revision,
+                    text,
+                    model,
+                    effort,
+                    permission_mode,
+                });
+            }
+            self.refresh(cx);
+            cx.notify();
+            return;
+        }
         let Some(thread) = self.state.selected_thread() else {
             return;
         };
@@ -1304,7 +1557,7 @@ impl Focusable for AppView {
 impl Render for AppView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let chat_open = self.state.selected_thread().is_some();
+        let chat_open = self.state.selected_thread().is_some() || self.state.draft_active;
         let busy = self
             .state
             .selected_thread()
@@ -1319,6 +1572,22 @@ impl Render for AppView {
             move |thread_id: ThreadId, _: &ClickEvent, _window: &mut Window, cx: &mut App| {
                 if let Some(view) = view.upgrade() {
                     view.update(cx, |view, cx| view.select_thread(thread_id, cx));
+                }
+            }
+        };
+        let on_rename = {
+            let view = cx.entity().downgrade();
+            move |thread_id: ThreadId, window: &mut Window, cx: &mut App| {
+                if let Some(view) = view.upgrade() {
+                    view.update(cx, |view, cx| view.begin_rename(thread_id, window, cx));
+                }
+            }
+        };
+        let on_archive = {
+            let view = cx.entity().downgrade();
+            move |thread_id: ThreadId, window: &mut Window, cx: &mut App| {
+                if let Some(view) = view.upgrade() {
+                    view.update(cx, |view, cx| view.confirm_archive(thread_id, window, cx));
                 }
             }
         };
@@ -1337,7 +1606,8 @@ impl Render for AppView {
                             .find(|workspace| workspace.workspace_id == id)
                         {
                             view.state.draft_cwd = workspace.path.clone();
-                            view.create_thread(window, cx);
+                            view.state.collapsed_workspaces.remove(&id);
+                            view.enter_draft(window, cx);
                         }
                     });
                 }
@@ -1403,6 +1673,7 @@ impl Render for AppView {
         });
         let on_abandon_create = cx.listener(|this, _: &ClickEvent, _, cx| {
             if this.state.abandon_create() {
+                this.pending_create = None;
                 this.refresh(cx);
                 cx.notify();
             }
@@ -1430,6 +1701,7 @@ impl Render for AppView {
             .bg(theme.background)
             .text_color(theme.foreground)
             .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &super::actions::NewThread, window, cx| this.create_thread(window, cx)))
             .on_action(cx.listener(|this, _: &super::actions::StopTurn, window, cx| this.dismiss_overlay(window, cx)))
             .on_action(
                 cx.listener(|this, _: &super::actions::DismissOverlay, window, cx| this.dismiss_overlay(window, cx)),
@@ -1446,12 +1718,16 @@ impl Render for AppView {
                             .flex_shrink_0()
                             .child(sidebar::render(
                                 (&self.state, theme.danger),
+                                (
+                                    self.renaming.map(|id| (id, self.rename_input.clone())),
+                                    on_rename,
+                                    on_archive,
+                                ),
                                 on_new,
                                 on_select,
                                 on_add,
                                 on_settings,
-                                on_workspace_new,
-                                on_toggle,
+                                (on_workspace_new, on_toggle),
                             )),
                     )
                     .child(
@@ -1650,5 +1926,42 @@ pub fn window_options(cx: &mut App) -> WindowOptions {
         ))),
         window_min_size: Some(size(px(760.), px(520.))),
         ..TitleBar::window_options()
+    }
+}
+
+#[cfg(test)]
+mod model_alias_tests {
+    use super::resolve_model;
+    fn model(id: &str, name: &str) -> regia_protocol::methods::ProviderModel {
+        regia_protocol::methods::ProviderModel {
+            id: id.into(),
+            display_name: Some(name.into()),
+            is_default: false,
+            hidden: false,
+            efforts: vec![],
+            default_effort: None,
+        }
+    }
+    #[test]
+    fn legacy_alias_resolves_latest_normal_model() {
+        let models = vec![
+            model("claude-opus-5-5[1m]", "Opus 5.5 [1m]"),
+            model("claude-opus-4-9", "Opus 4.9"),
+            model("claude-opus-5-5", "Opus 5.5"),
+            model("claude-sonnet-5-5", "Sonnet 5.5"),
+        ];
+        assert_eq!(
+            resolve_model("claude_code", &models, "opus")
+                .unwrap()
+                .display_name
+                .as_deref(),
+            Some("Opus 5.5")
+        );
+        assert_eq!(
+            resolve_model("claude_code", &models, "opus[1m]").unwrap().id,
+            "claude-opus-5-5[1m]"
+        );
+        assert!(resolve_model("codex", &models, "opus").is_none());
+        assert!(resolve_model("claude_code", &models, "unknown").is_none());
     }
 }

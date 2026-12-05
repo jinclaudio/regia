@@ -71,7 +71,7 @@ fn read_all_bytes(path: &Path) -> Vec<u8> {
 fn fresh_database_initializes_current_schema() {
     let mut store = Store::open_in_memory().expect("open");
     assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 4);
+    assert_eq!(SCHEMA_VERSION, 5);
 
     // 每张表都可读写，说明 DDL 完整执行。
     let thread_id = new_thread(&mut store, "fake");
@@ -1697,4 +1697,78 @@ fn recovery_reconstructs_result_for_linked_existing_thread() {
     let result: regia_protocol::methods::ThreadCreateResult =
         serde_json::from_value(store.command_result(&id).unwrap().unwrap()).unwrap();
     assert_eq!(result.thread.thread_id, thread_id);
+}
+
+#[test]
+fn thread_metadata_commands_are_idempotent_and_keep_archived_history() {
+    let mut store = Store::open_in_memory().unwrap();
+    let thread = new_thread(&mut store, "fake");
+    let rename_id = CommandId::new();
+    let first = store
+        .update_thread_command(rename_id, thread, Some("Renamed".into()), false, NOW)
+        .unwrap();
+    let retry = store
+        .update_thread_command(rename_id, thread, Some("Other".into()), false, NOW + 1)
+        .unwrap();
+    assert!(!first.replayed && retry.replayed);
+    assert_eq!(first.value, retry.value);
+    assert_eq!(store.thread(thread).unwrap().unwrap().title.as_deref(), Some("Renamed"));
+    store
+        .update_thread_command(CommandId::new(), thread, None, true, NOW + 2)
+        .unwrap();
+    assert!(store.threads().unwrap().is_empty());
+    assert!(store.thread(thread).unwrap().is_some());
+    assert_eq!(store.thread_events(thread, 1, 100).unwrap().events.len(), 2);
+}
+
+#[test]
+fn automatic_title_is_claimed_once_and_cannot_override_user_rename() {
+    let mut store = Store::open_in_memory().unwrap();
+    let thread = ThreadId::new();
+    let mut info = thread_info(thread, "fake");
+    info.title = None;
+    store.create_thread(&info).unwrap();
+    let turn = TurnId::new();
+    store.start_turn(thread, turn, NOW).unwrap();
+    store
+        .append(vec![
+            NewEvent::new(
+                thread,
+                Some(turn),
+                NOW,
+                EventPayload::UserMessage {
+                    text: "first message".into(),
+                },
+            ),
+            NewEvent::new(
+                thread,
+                Some(turn),
+                NOW,
+                EventPayload::TextDelta { text: "answer".into() },
+            ),
+        ])
+        .unwrap();
+    store.finish_turn(turn, TurnOutcome::Completed, None, NOW + 1).unwrap();
+    assert!(store.auto_title_enabled().unwrap());
+    store.set_auto_title_enabled(false).unwrap();
+    assert!(store.claim_auto_title(thread, turn).unwrap().is_none());
+    store.set_auto_title_enabled(true).unwrap();
+    assert_eq!(
+        store.claim_auto_title(thread, turn).unwrap(),
+        Some(("first message".into(), "answer".into()))
+    );
+    assert!(store.claim_auto_title(thread, turn).unwrap().is_none());
+    store
+        .update_thread_command(CommandId::new(), thread, Some("My title".into()), false, NOW + 2)
+        .unwrap();
+    assert!(
+        store
+            .apply_auto_title(thread, "Generated".into(), NOW + 3)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        store.thread(thread).unwrap().unwrap().title.as_deref(),
+        Some("My title")
+    );
 }

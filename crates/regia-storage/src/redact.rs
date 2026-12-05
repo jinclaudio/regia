@@ -155,6 +155,11 @@ impl Redactor {
                     *raw = map;
                 }
             }
+            EventPayload::ThreadUpdated { title, .. } => {
+                if let Some(title) = title {
+                    self.redact_str(title);
+                }
+            }
             EventPayload::NativeSessionAssigned { native_session_id } => self.redact_str(&mut native_session_id.0),
             EventPayload::TurnStarted | EventPayload::PermissionResolved { .. } | EventPayload::Usage { .. } => {}
         }

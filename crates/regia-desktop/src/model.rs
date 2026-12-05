@@ -871,6 +871,10 @@ impl ViewModel {
                         is_new_row: true,
                     })
                 }
+                EventPayload::ThreadUpdated { title, .. } => {
+                    view.info.title = title.clone();
+                    None
+                }
                 // 原生事件只用于诊断，不进入会话界面，但游标仍需推进。
                 EventPayload::NativeEvent { .. } | EventPayload::NativeSessionAssigned { .. } => None,
                 EventPayload::Unknown { type_name, raw } => {

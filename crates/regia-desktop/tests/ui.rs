@@ -1102,3 +1102,559 @@ fn model_picker_search_and_keyboard_selection(cx: &mut TestAppContext) {
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn new_session_is_draft_until_first_send_and_can_choose_codex(cx: &mut TestAppContext) {
+    use regia_desktop::state::UiCommand;
+    use regia_protocol::methods::ProviderModel;
+    let (handle, view) = open(cx);
+    let existing = ThreadId::new();
+    let provider = |id: &str, model: &str| ProviderInfo {
+        id: id.into(),
+        available: true,
+        version: None,
+        capabilities: vec![],
+        permission_modes: vec![],
+        unavailable_reason: None,
+        models: vec![ProviderModel {
+            id: model.into(),
+            display_name: Some(model.into()),
+            is_default: true,
+            hidden: false,
+            efforts: vec![],
+            default_effort: None,
+        }],
+    };
+    cx.update(|cx| {
+        view.update(cx, |view, _| {
+            view.push_event(UiEvent::Handshake(HelloResult {
+                protocol: ProtocolVersion::CURRENT,
+                daemon_version: "test".into(),
+                host_id: HostId::new(),
+                capabilities: vec!["agent_selection".into()],
+            }));
+            view.push_event(UiEvent::Providers(vec![
+                provider("claude_code", "claude-opus-5-5"),
+                provider("codex", "gpt-test"),
+            ]));
+            view.push_event(UiEvent::Threads(vec![thread_info(existing, "Existing")]));
+        })
+    });
+    pump(cx);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("threads-new", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().draft_active);
+        assert_eq!(view.read(cx).state().view.selected(), None);
+        window.click("agent-model", cx);
+        window.render_frame(cx);
+        assert_ne!(window.find("picker-provider:codex").disabled(), Some(true));
+        window.click("picker-provider:codex", cx);
+        window.render_frame(cx);
+        window.click("codex:gpt-test", cx);
+        window.render_frame(cx);
+        window.input("hello draft", cx);
+    })
+    .unwrap();
+    pump(cx);
+    cx.update(|cx| {
+        let mut commands = Vec::new();
+        while let Some(command) = view.update(cx, |view, _| view.try_recv_command()) {
+            commands.push(command);
+        }
+        assert!(
+            !commands
+                .iter()
+                .any(|command| matches!(command, UiCommand::CreateThread { .. }))
+        );
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("composer-send", cx);
+    })
+    .unwrap();
+    let create = cx.update(|cx| {
+        let mut found = None;
+        while let Some(command) = view.update(cx, |view, _| view.try_recv_command()) {
+            if matches!(command, UiCommand::CreateThread { .. }) {
+                assert!(found.replace(command).is_none());
+            }
+        }
+        found.expect("first send creates a thread")
+    });
+    let command_id = match &create {
+        UiCommand::CreateThread {
+            command_id,
+            provider,
+            model,
+            ..
+        } => {
+            assert_eq!(provider, "codex");
+            assert_eq!(model.as_deref(), Some("gpt-test"));
+            *command_id
+        }
+        _ => unreachable!(),
+    };
+    cx.update(|cx| {
+        view.update(cx, |view, _| {
+            view.push_event(UiEvent::CommandFailed {
+                command: create.clone(),
+                error: regia_desktop::backend::CommandError::OutcomeUnknown(regia_protocol::ProtocolError::new(
+                    regia_protocol::ErrorKind::Internal,
+                )),
+            });
+        })
+    });
+    pump(cx);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("retry-command", cx);
+    })
+    .unwrap();
+    cx.update(|cx| {
+        let mut retries = Vec::new();
+        while let Some(command) = view.update(cx, |view, _| view.try_recv_command()) {
+            if matches!(command, UiCommand::CreateThread { .. }) {
+                retries.push(command);
+            }
+        }
+        assert_eq!(retries, vec![create.clone()]);
+    });
+    let created_id = ThreadId::new();
+    let mut created = thread_info(created_id, "New");
+    created.provider = "codex".into();
+    created.model = Some("gpt-test".into());
+    cx.update(|cx| {
+        view.update(cx, |view, _| {
+            view.push_event(UiEvent::CommandCompleted { command_id });
+            view.push_event(UiEvent::ThreadCreated(created));
+        })
+    });
+    pump(cx);
+    cx.update(|cx| {
+        let mut sends = Vec::new();
+        while let Some(command) = view.update(cx, |view, _| view.try_recv_command()) {
+            if let UiCommand::SendMessage {
+                thread_id, text, model, ..
+            } = command
+            {
+                sends.push((thread_id, text, model));
+            }
+        }
+        assert_eq!(
+            sends,
+            vec![(created_id, "hello draft".to_string(), Some("gpt-test".to_string()))]
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn rejected_draft_creation_preserves_text_for_retry(cx: &mut TestAppContext) {
+    use regia_desktop::state::UiCommand;
+    let (handle, view) = open(cx);
+    cx.update(|cx| {
+        view.update(cx, |view, _| {
+            view.push_event(UiEvent::Handshake(HelloResult {
+                protocol: ProtocolVersion::CURRENT,
+                daemon_version: "test".into(),
+                host_id: HostId::new(),
+                capabilities: vec![],
+            }));
+        })
+    });
+    pump(cx);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("threads-new", cx);
+        window.input("keep this text", cx);
+    })
+    .unwrap();
+    pump(cx);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("composer-send", cx);
+    })
+    .unwrap();
+    let first = cx.update(|cx| {
+        loop {
+            let command = view
+                .update(cx, |view, _| view.try_recv_command())
+                .expect("create command");
+            if matches!(command, UiCommand::CreateThread { .. }) {
+                break command;
+            }
+        }
+    });
+    cx.update(|cx| {
+        view.update(cx, |view, _| {
+            view.push_event(UiEvent::CommandFailed {
+                command: first,
+                error: regia_desktop::backend::CommandError::Rejected {
+                    error: Box::new(regia_protocol::ProtocolError::new(regia_protocol::ErrorKind::Internal)),
+                    raw_kind: None,
+                },
+            });
+        })
+    });
+    pump(cx);
+    cx.update(|cx| assert!(view.read(cx).composer_can_send(cx)));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("composer-send", cx);
+    })
+    .unwrap();
+    let retry = cx.update(|cx| {
+        loop {
+            let command = view
+                .update(cx, |view, _| view.try_recv_command())
+                .expect("second create");
+            if matches!(command, UiCommand::CreateThread { .. }) {
+                break command;
+            }
+        }
+    });
+    let command_id = retry.command_id().unwrap();
+    let id = ThreadId::new();
+    cx.update(|cx| {
+        view.update(cx, |view, _| {
+            view.push_event(UiEvent::CommandCompleted { command_id });
+            view.push_event(UiEvent::ThreadCreated(thread_info(id, "New")));
+        })
+    });
+    pump(cx);
+    cx.update(|cx| {
+        let mut texts = Vec::new();
+        while let Some(command) = view.update(cx, |view, _| view.try_recv_command()) {
+            if let UiCommand::SendMessage { text, .. } = command {
+                texts.push(text);
+            }
+        }
+        assert_eq!(texts, ["keep this text"]);
+    });
+}
+
+#[gpui_kit::test]
+fn workspace_plus_opens_temporary_draft_and_refresh_does_not_select_thread(cx: &mut TestAppContext) {
+    use std::hash::{Hash, Hasher};
+    let (handle, view) = open(cx);
+    let workspace_id = regia_protocol::ids::WorkspaceId::new();
+    let other_id = regia_protocol::ids::WorkspaceId::new();
+    let mut existing = thread_info(ThreadId::new(), "Existing");
+    existing.workspace_id = Some(other_id);
+    cx.update(|cx| {
+        view.update(cx, |view, _| {
+            view.push_event(UiEvent::Handshake(HelloResult {
+                protocol: ProtocolVersion::CURRENT,
+                daemon_version: "test".into(),
+                host_id: HostId::new(),
+                capabilities: vec!["workspaces".into()],
+            }));
+            view.push_event(UiEvent::Workspaces(vec![regia_protocol::methods::WorkspaceInfo {
+                workspace_id,
+                name: "Target".into(),
+                path: "/tmp/target-workspace".into(),
+                created_ms: 0,
+            }]));
+            view.push_event(UiEvent::Threads(vec![existing.clone()]));
+        })
+    });
+    pump(cx);
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    regia_protocol::ThreadId(workspace_id.0).hash(&mut hasher);
+    let seed = hasher.finish();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(("workspace-new-thread", seed), cx);
+    })
+    .unwrap();
+    cx.update(|cx| {
+        view.update(cx, |view, _| {
+            assert!(view.state().draft_active);
+            assert_eq!(view.state().draft_cwd, "/tmp/target-workspace");
+            view.push_event(UiEvent::Threads(vec![existing.clone()]));
+        })
+    });
+    pump(cx);
+    cx.update(|cx| {
+        assert!(view.read(cx).state().draft_active);
+        assert_eq!(view.read(cx).state().view.selected(), None);
+    });
+    cx.update(|cx| view.update(cx, |view, cx| view.select_thread(existing.thread_id, cx)));
+    cx.update(|cx| assert!(!view.read(cx).state().draft_active));
+    cx.update(regia_desktop::ui::install);
+    cx.update_window(handle, |_, window, cx| {
+        view.read(cx).focus_handle(cx).focus(window, cx);
+        window.render_frame(cx);
+        window.press("ctrl-n", cx);
+    })
+    .unwrap();
+    cx.update(|cx| assert!(view.read(cx).state().draft_active));
+}
+
+#[gpui_kit::test]
+fn existing_claude_alias_displays_concrete_name(cx: &mut TestAppContext) {
+    use regia_protocol::methods::ProviderModel;
+    let (handle, view) = open(cx);
+    let mut thread = thread_info(ThreadId::new(), "Old session");
+    thread.model = Some("opus".into());
+    cx.update(|cx| {
+        view.update(cx, |view, _| {
+            view.push_event(UiEvent::Handshake(HelloResult {
+                protocol: ProtocolVersion::CURRENT,
+                daemon_version: "test".into(),
+                host_id: HostId::new(),
+                capabilities: vec!["agent_selection".into()],
+            }));
+            view.push_event(UiEvent::Providers(vec![ProviderInfo {
+                id: "claude_code".into(),
+                available: true,
+                version: None,
+                capabilities: vec![],
+                models: vec![ProviderModel {
+                    id: "claude-opus-5-5".into(),
+                    display_name: Some("Opus 5.5".into()),
+                    is_default: false,
+                    hidden: false,
+                    efforts: vec![],
+                    default_effort: None,
+                }],
+                permission_modes: vec![],
+                unavailable_reason: None,
+            }]));
+            view.push_event(UiEvent::Threads(vec![thread]));
+        })
+    });
+    pump(cx);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("agent-model").label(), Some("Opus 5.5"));
+        window.click("agent-model", cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("claude_code:claude-opus-5-5").label(), Some("Opus 5.5"));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn thread_title_can_be_edited_inline(cx: &mut TestAppContext) {
+    use regia_desktop::state::UiCommand;
+    let (handle, view) = open(cx);
+    let id = ThreadId::new();
+    cx.update(|cx| {
+        view.update(cx, |view, _| {
+            view.push_event(UiEvent::Handshake(HelloResult {
+                protocol: ProtocolVersion::CURRENT,
+                daemon_version: "test".into(),
+                host_id: HostId::new(),
+                capabilities: vec!["thread_metadata".into()],
+            }));
+            view.push_event(UiEvent::Threads(vec![thread_info(id, "Old title")]));
+        })
+    });
+    pump(cx);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.double_click("sidebar-item", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("thread-rename-input").is_some());
+        window.input("New title", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    pump(cx);
+    cx.update(|cx| {
+        let mut commands = Vec::new();
+        while let Some(command) = view.update(cx, |view, _| view.try_recv_command()) {
+            if let UiCommand::RenameThread { thread_id, title, .. } = command {
+                commands.push((thread_id, title));
+            }
+        }
+        assert_eq!(commands, vec![(id, "New title".into())]);
+    });
+}
+
+#[gpui_kit::test]
+fn thread_menu_archive_requires_confirmation(cx: &mut TestAppContext) {
+    use regia_desktop::state::UiCommand;
+    let (handle, view) = open(cx);
+    let id = ThreadId::new();
+    cx.update(|cx| {
+        view.update(cx, |view, _| {
+            view.push_event(UiEvent::Handshake(HelloResult {
+                protocol: ProtocolVersion::CURRENT,
+                daemon_version: "test".into(),
+                host_id: HostId::new(),
+                capabilities: vec!["thread_metadata".into()],
+            }));
+            view.push_event(UiEvent::Threads(vec![thread_info(id, "Old title")]));
+        })
+    });
+    pump(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |view, cx| view.set_language(Language::En, window, cx));
+        window.render_frame(cx);
+        window.click_with_options(
+            "sidebar-item",
+            gpui_kit::test::ClickOptions::new()
+                .with_button(gpui_kit::MouseButton::Right)
+                .with_offset(gpui_kit::point(px(12.), px(12.))),
+            cx,
+        );
+    })
+    .unwrap();
+    pump(cx);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press("down", cx);
+        window.press("down", cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("archive-confirm").is_some(),
+            "rename input present: {}",
+            window.try_find("thread-rename-input").is_some()
+        );
+        window.click("archive-cancel", cx);
+    })
+    .unwrap();
+    cx.update(|cx| {
+        while let Some(command) = view.update(cx, |view, _| view.try_recv_command()) {
+            assert!(!matches!(command, UiCommand::ArchiveThread { .. }));
+        }
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(gpui_kit::SharedString::from(format!("thread-more:{id}")), cx);
+    })
+    .unwrap();
+    pump(cx);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press("down", cx);
+        window.press("down", cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        window.click("archive-confirm", cx);
+    })
+    .unwrap();
+    cx.update(|cx| {
+        let mut archived = Vec::new();
+        while let Some(command) = view.update(cx, |view, _| view.try_recv_command()) {
+            if let UiCommand::ArchiveThread { thread_id, .. } = command {
+                archived.push(thread_id);
+            }
+        }
+        assert_eq!(archived, vec![id]);
+    });
+}
+
+#[gpui_kit::test]
+fn automatic_title_setting_dispatches_switch_change(cx: &mut TestAppContext) {
+    use regia_desktop::state::UiCommand;
+    let (handle, view) = open(cx);
+    cx.update(|cx| {
+        view.update(cx, |view, _| {
+            view.push_event(UiEvent::AutoTitleSettings(true));
+        })
+    });
+    pump(cx);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("open-settings", cx);
+        window.render_frame(cx);
+        window.click("settings-auto-title", cx);
+    })
+    .unwrap();
+    cx.update(|cx| {
+        let mut changed = Vec::new();
+        while let Some(command) = view.update(cx, |view, _| view.try_recv_command()) {
+            if let UiCommand::SetAutoTitle { enabled } = command {
+                changed.push(enabled);
+            }
+        }
+        assert_eq!(changed, vec![false]);
+    });
+}
+
+#[gpui_kit::test]
+fn rename_escape_cancels_and_blur_saves(cx: &mut TestAppContext) {
+    use regia_desktop::state::UiCommand;
+    let (handle, view) = open(cx);
+    cx.update(regia_desktop::ui::install);
+    cx.update_window(handle, |_, window, _| window.activate_window())
+        .unwrap();
+    pump(cx);
+    let id = ThreadId::new();
+    cx.update(|cx| {
+        view.update(cx, |view, _| {
+            view.push_event(UiEvent::Handshake(HelloResult {
+                protocol: ProtocolVersion::CURRENT,
+                daemon_version: "test".into(),
+                host_id: HostId::new(),
+                capabilities: vec!["thread_metadata".into()],
+            }));
+            view.push_event(UiEvent::Threads(vec![thread_info(id, "Original")]));
+        })
+    });
+    pump(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |view, cx| view.create_thread(window, cx));
+        window.render_frame(cx);
+    })
+    .unwrap();
+    pump(cx);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.double_click("sidebar-item", cx);
+        window.render_frame(cx);
+        window.input("Cancelled", cx);
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("thread-rename-input").is_none());
+    })
+    .unwrap();
+    cx.update(|cx| {
+        while let Some(command) = view.update(cx, |view, _| view.try_recv_command()) {
+            assert!(!matches!(command, UiCommand::RenameThread { .. }));
+        }
+    });
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |view, cx| view.focus_composer(window, cx));
+        window.render_frame(cx);
+    })
+    .unwrap();
+    pump(cx);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.double_click("sidebar-item", cx);
+    })
+    .unwrap();
+    pump(cx);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("thread-rename-input").is_some());
+        assert_eq!(
+            window.find("thread-rename-input").focused(),
+            Some(true),
+            "rename input focus"
+        );
+        window.input("Blur title", cx);
+    })
+    .unwrap();
+    pump(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |view, cx| view.focus_composer(window, cx));
+    })
+    .unwrap();
+    pump(cx);
+    cx.update(|cx| {
+        let mut titles = Vec::new();
+        while let Some(command) = view.update(cx, |view, _| view.try_recv_command()) {
+            if let UiCommand::RenameThread { title, .. } = command {
+                titles.push(title);
+            }
+        }
+        assert_eq!(titles, vec!["Blur title"]);
+    });
+}

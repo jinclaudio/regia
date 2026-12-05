@@ -167,8 +167,15 @@ permission-default-desc = Use the agent’s permission settings
 permission-unknown = Unknown mode
 permission-unknown-desc = Provided by the agent
 model-picker-search = Search models…
-model-picker-locked = An existing thread cannot change its agent
+model-picker-locked = An existing thread cannot change its agent. Create a new session to choose another agent.
 model-picker-old = Older models ({ $count })
 model-desc-opus = Capable for complex work
 model-desc-sonnet = Fast for everyday work
 model-desc-fable = For the most demanding long tasks
+
+settings-auto-title = Automatically name new sessions
+thread-rename = Rename
+thread-archive = Archive
+thread-archive-confirm = Archive this session?
+thread-archive-confirm-action = Archive
+thread-more = More actions

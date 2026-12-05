@@ -655,3 +655,40 @@ async fn invalid_permission_mode_failure_is_replayed() {
     );
     core.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn thread_rename_and_archive_broadcast_to_all_subscribers_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = Core::open(dir.path().join("db"), vec![Arc::new(FakeAdapter::new())])
+        .await
+        .unwrap();
+    let thread = core.create_thread("fake", dir.path().to_owned(), None).await.unwrap();
+    let mut first = core.subscribe();
+    let mut second = core.subscribe();
+    let command = CommandId::new();
+    core.update_thread(command, thread.thread_id, Some("New name".into()), false)
+        .await
+        .unwrap();
+    let a = first.recv().await.unwrap();
+    let b = second.recv().await.unwrap();
+    assert_eq!(a, b);
+    assert!(
+        matches!(a.event.payload, EventPayload::ThreadUpdated { title: Some(ref title), archived:false } if title == "New name")
+    );
+    core.update_thread(command, thread.thread_id, Some("Ignored".into()), false)
+        .await
+        .unwrap();
+    assert!(first.try_recv().is_err());
+    core.update_thread(CommandId::new(), thread.thread_id, None, true)
+        .await
+        .unwrap();
+    assert!(matches!(
+        first.recv().await.unwrap().event.payload,
+        EventPayload::ThreadUpdated { archived: true, .. }
+    ));
+    assert!(matches!(
+        second.recv().await.unwrap().event.payload,
+        EventPayload::ThreadUpdated { archived: true, .. }
+    ));
+    core.shutdown().await.unwrap();
+}

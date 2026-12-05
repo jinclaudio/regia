@@ -9,6 +9,8 @@ use gpui_kit::component::{
     button::Button,
     button::ButtonVariants as _,
     h_flex,
+    input::{Input, InputState},
+    menu::{DropdownMenu as _, PopupMenuItem},
     sidebar::{Sidebar, SidebarFooter, SidebarGroup, SidebarHeader, SidebarItem, SidebarMenu, SidebarMenuItem},
     tooltip::Tooltip,
 };
@@ -133,14 +135,23 @@ fn uuid_seed(thread_id: regia_protocol::ThreadId) -> u64 {
 /// Render workspace groups with the kit's sidebar components.
 pub fn render(
     state_and_tally: (&AppState, Hsla),
+    management: (
+        Option<(regia_protocol::ThreadId, Entity<InputState>)>,
+        impl Fn(regia_protocol::ThreadId, &mut Window, &mut App) + Clone + 'static,
+        impl Fn(regia_protocol::ThreadId, &mut Window, &mut App) + Clone + 'static,
+    ),
     on_new: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_select: impl Fn(regia_protocol::ThreadId, &ClickEvent, &mut Window, &mut App) + Clone + 'static,
     on_add: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_settings: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    on_workspace_new: impl Fn(regia_protocol::ids::WorkspaceId, &ClickEvent, &mut Window, &mut App) + Clone + 'static,
-    on_toggle: impl Fn(regia_protocol::ids::WorkspaceId, &ClickEvent, &mut Window, &mut App) + Clone + 'static,
+    workspace_actions: (
+        impl Fn(regia_protocol::ids::WorkspaceId, &ClickEvent, &mut Window, &mut App) + Clone + 'static,
+        impl Fn(regia_protocol::ids::WorkspaceId, &ClickEvent, &mut Window, &mut App) + Clone + 'static,
+    ),
 ) -> impl IntoElement {
     let (state, tally) = state_and_tally;
+    let (editing, on_rename, on_archive) = management;
+    let (on_workspace_new, on_toggle) = workspace_actions;
     let rows = rows(state);
     let supported = state
         .hello
@@ -180,20 +191,89 @@ pub fn render(
     let make_item = |row: &ThreadRow| {
         let select = on_select.clone();
         let thread_id = row.thread_id;
-        SidebarMenuItem::new(row.title.clone())
-            .when(row.busy, |item| {
-                item.accessibility_label(format!("{}: {}", row.title, state.text("threads-status-running")))
-            })
-            .active(row.selected)
-            .on_click(move |event, window, cx| select(thread_id, event, window, cx))
-            .when(row.busy, |item| {
-                item.border_l_2().border_color(tally).icon(
-                    Icon::default()
-                        .data(crate::TALLY_DOT_SVG)
-                        .text_color(tally)
-                        .size(px(7.)),
+        let rename = on_rename.clone();
+        let archive = on_archive.clone();
+        let context_rename = rename.clone();
+        let context_archive = archive.clone();
+        let click_rename = rename.clone();
+        let rename_label = state.text("thread-rename");
+        let archive_label = state.text("thread-archive");
+        let more_label = state.text("thread-more");
+        let metadata_supported = state
+            .hello
+            .as_ref()
+            .is_some_and(|hello| hello.capabilities.iter().any(|cap| cap == "thread_metadata"));
+        let edit = editing
+            .as_ref()
+            .filter(|(id, _)| *id == thread_id)
+            .map(|(_, input)| input.clone());
+        let mut item = SidebarMenuItem::new(if edit.is_some() {
+            String::new()
+        } else {
+            row.title.clone()
+        })
+        .when(row.busy, |item| {
+            item.accessibility_label(format!("{}: {}", row.title, state.text("threads-status-running")))
+        })
+        .active(row.selected)
+        .on_click(move |event, window, cx| {
+            if metadata_supported && event.click_count() == 2 {
+                click_rename(thread_id, window, cx);
+            } else {
+                select(thread_id, event, window, cx);
+            }
+        })
+        .when(row.busy, |item| {
+            item.border_l_2().border_color(tally).icon(
+                Icon::default()
+                    .data(crate::TALLY_DOT_SVG)
+                    .text_color(tally)
+                    .size(px(7.)),
+            )
+        });
+        if metadata_supported {
+            let rename_text = rename_label.clone();
+            let archive_text = archive_label.clone();
+            item = item.context_menu(move |menu, _, _| {
+                let rename = context_rename.clone();
+                let archive = context_archive.clone();
+                menu.item(
+                    PopupMenuItem::new(rename_text.clone())
+                        .on_click(move |_, window, cx| rename(thread_id, window, cx)),
                 )
-            })
+                .item(
+                    PopupMenuItem::new(archive_text.clone())
+                        .on_click(move |_, window, cx| archive(thread_id, window, cx)),
+                )
+            });
+            item = item.suffix(move |_, _| {
+                if let Some(input) = &edit {
+                    return Input::new(input).id("thread-rename-input").into_any_element();
+                }
+                let rename = rename.clone();
+                let archive = archive.clone();
+                let rename_label = rename_label.clone();
+                let archive_label = archive_label.clone();
+                Button::new(SharedString::from(format!("thread-more:{thread_id}")))
+                    .ghost()
+                    .icon(IconName::Ellipsis)
+                    .accessibility_label(more_label.clone())
+                    .dropdown_menu(move |menu, _, _| {
+                        let rename = rename.clone();
+                        let archive = archive.clone();
+                        menu.item(
+                            PopupMenuItem::new(rename_label.clone())
+                                .on_click(move |_, window, cx| rename(thread_id, window, cx)),
+                        )
+                        .item(
+                            PopupMenuItem::new(archive_label.clone())
+                                .on_click(move |_, window, cx| archive(thread_id, window, cx)),
+                        )
+                    })
+                    .into_any_element()
+            });
+        }
+        item
     };
     let mut groups: Vec<WorkspaceGroup> = Vec::new();
     if supported {
@@ -207,6 +287,9 @@ pub fn render(
             let new_label = state.text("workspace-new-thread");
             let mut menu = SidebarMenu::new();
             if !collapsed {
+                if state.draft_active && state.draft_cwd == workspace.path {
+                    menu = menu.child(SidebarMenuItem::new(state.text("threads-untitled")).active(true));
+                }
                 menu = menu.children(rows.iter().filter(|row| row.workspace_id == Some(id)).map(&make_item));
             }
             groups.push(WorkspaceGroup {
@@ -257,18 +340,30 @@ pub fn render(
                     .any(|workspace| Some(workspace.workspace_id) == row.workspace_id)
             })
             .collect();
-        if !unassigned.is_empty() {
+        let unassigned_draft = state.draft_active
+            && !state
+                .workspaces
+                .iter()
+                .any(|workspace| workspace.path == state.draft_cwd);
+        if !unassigned.is_empty() || unassigned_draft {
+            let mut menu = SidebarMenu::new();
+            if unassigned_draft {
+                menu = menu.child(SidebarMenuItem::new(state.text("threads-untitled")).active(true));
+            }
             groups.push(WorkspaceGroup {
                 path: None,
                 group: SidebarGroup::new(state.text("workspace-unassigned"))
-                    .child(SidebarMenu::new().children(unassigned.into_iter().map(&make_item))),
+                    .child(menu.children(unassigned.into_iter().map(&make_item))),
             });
         }
-    } else if !rows.is_empty() {
+    } else if !rows.is_empty() || state.draft_active {
+        let mut menu = SidebarMenu::new();
+        if state.draft_active {
+            menu = menu.child(SidebarMenuItem::new(state.text("threads-untitled")).active(true));
+        }
         groups.push(WorkspaceGroup {
             path: None,
-            group: SidebarGroup::new(state.text("threads-header"))
-                .child(SidebarMenu::new().children(rows.iter().map(&make_item))),
+            group: SidebarGroup::new(state.text("threads-header")).child(menu.children(rows.iter().map(&make_item))),
         });
     }
     if groups.is_empty() {

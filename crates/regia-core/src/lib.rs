@@ -171,6 +171,61 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
+fn compact_title(text: &str, chinese: bool) -> String {
+    let line = text
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or_default()
+        .trim()
+        .trim_matches(['\"', '\'', '“', '”', '「', '」']);
+    if chinese {
+        line.chars().take(16).collect()
+    } else {
+        line.split_whitespace().take(6).collect::<Vec<_>>().join(" ")
+    }
+}
+
+async fn generate_title(user: &str, reply: &str, turn_id: TurnId) -> String {
+    generate_title_with_program("claude", user, reply, turn_id).await
+}
+
+async fn generate_title_with_program(program: &str, user: &str, reply: &str, turn_id: TurnId) -> String {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt as _;
+    let chinese = user.chars().any(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch));
+    let fallback = compact_title(user, chinese);
+    let directory = std::env::temp_dir().join(format!("regia-title-{turn_id}"));
+    if tokio::fs::create_dir(&directory).await.is_err() {
+        return fallback;
+    }
+    let result = async {
+        let mut child = tokio::process::Command::new(program)
+            .args(["-p", "--model", "claude-haiku-5-5", "--tools", "", "--strict-mcp-config", "--mcp-config", r#"{"mcpServers":{}}"#, "--no-session-persistence", "--disable-slash-commands", "--settings", r#"{"disableAllHooks":true}"#,
+                "--system-prompt", "Generate only a short conversation title in the user's language. Maximum 16 Chinese characters or 6 English words. No quotes or explanation."])
+            .current_dir(&directory).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true).spawn().ok()?;
+        let mut input = child.stdin.take()?;
+        input
+            .write_all(format!("Create a concise title for this conversation. Do not answer the message. Return only the title.\n\n<user_message>\n{user}\n</user_message>\n<assistant_reply>\n{reply}\n</assistant_reply>\n\nTitle:").as_bytes())
+            .await
+            .ok()?;
+        drop(input);
+        let output = child.wait_with_output().await.ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let title = compact_title(&String::from_utf8_lossy(&output.stdout), chinese);
+        let title_has_chinese = title.chars().any(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch));
+        (!title.is_empty() && title_has_chinese == chinese).then_some(title)
+    };
+    let title = tokio::time::timeout(std::time::Duration::from_secs(30), result)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(fallback);
+    let _ = tokio::fs::remove_dir_all(&directory).await;
+    title
+}
+
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -363,6 +418,27 @@ impl Core {
     }
     pub fn subscribe(&self) -> broadcast::Receiver<EventEnvelope> {
         self.store.subscribe()
+    }
+
+    pub async fn update_thread(
+        &self,
+        command_id: regia_protocol::CommandId,
+        thread_id: ThreadId,
+        title: Option<String>,
+        archive: bool,
+    ) -> Result<()> {
+        if !archive && title.as_deref().is_none_or(|title| title.trim().is_empty()) {
+            return Err(regia_protocol::ProtocolError::new(regia_protocol::ErrorKind::InvalidParams).into());
+        }
+        self.store
+            .submit(move |store, events| {
+                let outcome = store.update_thread_command(command_id, thread_id, title, archive, now_ms())?;
+                if !outcome.replayed {
+                    let _ = events.send(outcome.value);
+                }
+                Ok(())
+            })
+            .await
     }
 
     pub async fn create_thread(&self, provider: &str, cwd: PathBuf, title: Option<String>) -> Result<ThreadInfo> {
@@ -688,6 +764,17 @@ impl Core {
                     *reason = Some("daemon_shutdown".into());
                 }
                 let terminal = matches!(item.event.payload, EventPayload::TurnEnd { .. });
+                let title_turn = if matches!(
+                    item.event.payload,
+                    EventPayload::TurnEnd {
+                        outcome: TurnOutcome::Completed,
+                        ..
+                    }
+                ) {
+                    item.turn_id
+                } else {
+                    None
+                };
                 let result = writer
                     .submit({
                         let provider = provider.clone();
@@ -734,6 +821,27 @@ impl Core {
                     }
                     tracing::error!(%error, "failed to persist provider event");
                     break;
+                }
+                if let Some(turn_id) = title_turn {
+                    let title_writer = writer.clone();
+                    tokio::spawn(async move {
+                        if let Ok(Some((user, reply))) = title_writer
+                            .execute(move |store| store.claim_auto_title(thread_id, turn_id))
+                            .await
+                        {
+                            let title = generate_title(&user, &reply, turn_id).await;
+                            if !title.is_empty() {
+                                let _ = title_writer
+                                    .submit(move |store, events| {
+                                        if let Some(event) = store.apply_auto_title(thread_id, title, now_ms())? {
+                                            let _ = events.send(event);
+                                        }
+                                        Ok(())
+                                    })
+                                    .await;
+                            }
+                        }
+                    });
                 }
             }
         });
@@ -2232,5 +2340,98 @@ mod tests {
         assert!(error.to_string().contains("session setup"));
         drop(guard);
         core.shutdown().await.unwrap();
+    }
+}
+
+#[cfg(all(test, unix))]
+mod title_generation_tests {
+    use super::*;
+    #[tokio::test]
+    async fn script_naming_runs_once_and_respects_user_rename() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("namer");
+        std::fs::write(&program, "#!/bin/sh\ncat >/dev/null\nprintf 'Generated title'\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut store = Store::open_in_memory().unwrap();
+        let thread_id = ThreadId::new();
+        store
+            .create_thread(&ThreadInfo {
+                workspace_id: None,
+                model: None,
+                effort: None,
+                permission_mode: None,
+                thread_id,
+                provider: "fake".into(),
+                cwd: dir.path().to_string_lossy().into(),
+                title: None,
+                status: ThreadStatus::Idle,
+                active_turn: None,
+                created_ms: 1,
+                last_activity_ms: 1,
+                last_thread_seq: 0,
+            })
+            .unwrap();
+        let turn_id = TurnId::new();
+        store.start_turn(thread_id, turn_id, 2).unwrap();
+        store
+            .append(vec![
+                NewEvent::new(
+                    thread_id,
+                    Some(turn_id),
+                    2,
+                    EventPayload::UserMessage {
+                        text: "first question".into(),
+                    },
+                ),
+                NewEvent::new(
+                    thread_id,
+                    Some(turn_id),
+                    3,
+                    EventPayload::TextDelta { text: "answer".into() },
+                ),
+            ])
+            .unwrap();
+        store.finish_turn(turn_id, TurnOutcome::Completed, None, 4).unwrap();
+        let (user, reply) = store.claim_auto_title(thread_id, turn_id).unwrap().unwrap();
+        let generated = generate_title_with_program(program.to_str().unwrap(), &user, &reply, turn_id).await;
+        store
+            .update_thread_command(
+                regia_protocol::CommandId::new(),
+                thread_id,
+                Some("Manual title".into()),
+                false,
+                5,
+            )
+            .unwrap();
+        assert!(store.apply_auto_title(thread_id, generated, 6).unwrap().is_none());
+        assert!(store.claim_auto_title(thread_id, turn_id).unwrap().is_none());
+        assert_eq!(
+            store.thread(thread_id).unwrap().unwrap().title.as_deref(),
+            Some("Manual title")
+        );
+    }
+
+    #[tokio::test]
+    async fn scripted_namer_and_fallback_are_bounded() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("namer");
+        std::fs::write(
+            &program,
+            "#!/bin/sh\ncat >/dev/null\nprintf 'one two three four five six seven eight'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let title = generate_title_with_program(program.to_str().unwrap(), "question", "reply", TurnId::new()).await;
+        assert_eq!(title, "one two three four five six");
+        let fallback = generate_title_with_program(
+            "/missing-regia-title-program",
+            "中文问题一二三四五六七八九十更多",
+            "reply",
+            TurnId::new(),
+        )
+        .await;
+        assert!(fallback.chars().count() <= 16);
     }
 }

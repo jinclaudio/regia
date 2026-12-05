@@ -80,7 +80,7 @@ pub async fn connection_tracked(
                         break;
                     }
                     handshake = true;
-                    let result = HelloResult { protocol: ProtocolVersion::CURRENT, daemon_version: env!("CARGO_PKG_VERSION").into(), host_id: core.host_id(), capabilities: vec!["targeted_cancel".into(), "workspaces".into(), "agent_selection".into(), "permission_modes".into()] };
+                    let result = HelloResult { protocol: ProtocolVersion::CURRENT, daemon_version: env!("CARGO_PKG_VERSION").into(), host_id: core.host_id(), capabilities: vec!["targeted_cancel".into(), "workspaces".into(), "agent_selection".into(), "permission_modes".into(), "thread_metadata".into()] };
                     write_line(&mut writer, &Response::ok(request.id, result)?).await?;
                     continue;
                 }
@@ -292,6 +292,37 @@ async fn dispatch(core: &Core, request: Request, started_ms: i64) -> Response {
             }
             Err(_) => Err(ProtocolError::new(ErrorKind::InvalidParams)),
         },
+        methods::SETTINGS_GET => core
+            .store()
+            .execute(|store| store.auto_title_enabled())
+            .await
+            .map(|enabled| json!({"enabled":enabled}))
+            .map_err(map_error),
+        methods::SETTINGS_AUTO_TITLE => match serde_json::from_value::<methods::AutoTitleSettings>(request.params) {
+            Ok(params) => core
+                .store()
+                .execute(move |store| store.set_auto_title_enabled(params.enabled))
+                .await
+                .map(|()| json!({"enabled":params.enabled}))
+                .map_err(map_error),
+            Err(_) => Err(ProtocolError::new(ErrorKind::InvalidParams)),
+        },
+        methods::THREAD_RENAME => match serde_json::from_value::<methods::ThreadRenameParams>(request.params) {
+            Ok(params) => core
+                .update_thread(params.command_id, params.thread_id, Some(params.title), false)
+                .await
+                .map(|()| json!({}))
+                .map_err(map_error),
+            Err(_) => Err(ProtocolError::new(ErrorKind::InvalidParams)),
+        },
+        methods::THREAD_ARCHIVE => match serde_json::from_value::<methods::ThreadArchiveParams>(request.params) {
+            Ok(params) => core
+                .update_thread(params.command_id, params.thread_id, None, true)
+                .await
+                .map(|()| json!({}))
+                .map_err(map_error),
+            Err(_) => Err(ProtocolError::new(ErrorKind::InvalidParams)),
+        },
         methods::THREAD_SEND => match serde_json::from_value::<ThreadSendParams>(request.params) {
             Ok(params) => core
                 .send_command(params)
@@ -317,12 +348,23 @@ async fn dispatch(core: &Core, request: Request, started_ms: i64) -> Response {
             Err(_) => Err(ProtocolError::new(ErrorKind::InvalidParams)),
         },
         methods::PROVIDER_LIST => Ok(json!({"providers": core.provider_list().await})),
-        methods::THREAD_LIST => core
-            .readers()
-            .execute(|conn| Ok(regia_storage::ReadStore::new(conn).threads()?))
-            .await
-            .map(|threads| json!(ThreadListResult { threads }))
-            .map_err(map_error),
+        methods::THREAD_LIST => {
+            let params: methods::ThreadListParams = if request.params.is_null() {
+                Default::default()
+            } else {
+                match serde_json::from_value(request.params) {
+                    Ok(params) => params,
+                    Err(_) => return Response::err(id, ProtocolError::new(ErrorKind::InvalidParams)),
+                }
+            };
+            core.readers()
+                .execute(move |conn| {
+                    Ok(regia_storage::ReadStore::new(conn).threads_including_archived(params.include_archived)?)
+                })
+                .await
+                .map(|threads| json!(ThreadListResult { threads }))
+                .map_err(map_error)
+        }
         methods::THREAD_GET => match serde_json::from_value::<ThreadRef>(request.params) {
             Ok(params) => match core
                 .readers()

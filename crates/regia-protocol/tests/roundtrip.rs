@@ -142,3 +142,30 @@ fn permission_mode_roundtrips_and_legacy_requests_omit_it() {
             .is_none()
     );
 }
+
+#[test]
+fn thread_metadata_roundtrip_preserves_command_and_update() {
+    let command = regia_protocol::methods::ThreadRenameParams {
+        command_id: regia_protocol::CommandId::new(),
+        thread_id: regia_protocol::ThreadId::new(),
+        title: "A title".into(),
+    };
+    assert_eq!(
+        serde_json::from_value::<regia_protocol::methods::ThreadRenameParams>(serde_json::to_value(&command).unwrap())
+            .unwrap(),
+        command
+    );
+    let event = regia_protocol::EventPayload::ThreadUpdated {
+        title: Some("A title".into()),
+        archived: true,
+    };
+    assert_eq!(
+        serde_json::from_value::<regia_protocol::EventPayload>(serde_json::to_value(&event).unwrap()).unwrap(),
+        event
+    );
+    assert!(
+        !serde_json::from_str::<regia_protocol::methods::ThreadListParams>("{}")
+            .unwrap()
+            .include_archived
+    );
+}

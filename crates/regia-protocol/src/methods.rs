@@ -13,6 +13,10 @@ pub const WORKSPACE_REMOVE: &str = "workspace.remove";
 pub const THREAD_CREATE: &str = "thread.create";
 pub const THREAD_LIST: &str = "thread.list";
 pub const THREAD_GET: &str = "thread.get";
+pub const THREAD_RENAME: &str = "thread.rename";
+pub const THREAD_ARCHIVE: &str = "thread.archive";
+pub const SETTINGS_GET: &str = "settings.get";
+pub const SETTINGS_AUTO_TITLE: &str = "settings.auto_title";
 pub const THREAD_SEND: &str = "thread.send";
 pub const TURN_CANCEL: &str = "turn.cancel";
 pub const PERMISSION_RESPOND: &str = "permission.respond";
@@ -120,6 +124,30 @@ pub struct ThreadCreateParams {
     pub permission_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoTitleSettings {
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ThreadRenameParams {
+    pub command_id: CommandId,
+    pub thread_id: ThreadId,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ThreadArchiveParams {
+    pub command_id: CommandId,
+    pub thread_id: ThreadId,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ThreadListParams {
+    #[serde(default)]
+    pub include_archived: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

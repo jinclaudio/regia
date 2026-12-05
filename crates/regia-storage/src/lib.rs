@@ -308,6 +308,11 @@ fn shrink_payload(payload: &mut EventPayload, budget: usize, native_type: &mut O
             *raw = Value::Null;
             return true;
         }
+        EventPayload::ThreadUpdated { title, .. } => {
+            if let Some(text) = title {
+                truncate(text);
+            }
+        }
         EventPayload::NativeSessionAssigned { .. } => {}
         EventPayload::Unknown { raw, .. } => {
             raw.clear();
@@ -581,9 +586,15 @@ impl<'a> ReadStore<'a> {
     }
 
     pub fn threads(&self) -> Result<Vec<ThreadInfo>> {
-        let sql = format!("SELECT {THREAD_COLUMNS} FROM threads t ORDER BY t.last_activity_ms DESC, t.created_ms DESC");
+        self.threads_including_archived(false)
+    }
+
+    pub fn threads_including_archived(&self, include_archived: bool) -> Result<Vec<ThreadInfo>> {
+        let sql = format!(
+            "SELECT {THREAD_COLUMNS} FROM threads t WHERE (?1 OR t.archived = 0) ORDER BY t.last_activity_ms DESC, t.created_ms DESC"
+        );
         let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map([], row_to_thread)?;
+        let rows = stmt.query_map([include_archived], row_to_thread)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -810,6 +821,12 @@ impl Store {
                 self.redacted_opt(info.permission_mode.as_deref())
             ],
         )?;
+        if info.title.as_deref().is_some_and(|title| !title.trim().is_empty()) {
+            self.conn.execute(
+                "UPDATE threads SET title_source = 'user' WHERE thread_id = ?1",
+                [info.thread_id.to_string()],
+            )?;
+        }
         Ok(())
     }
 
@@ -846,6 +863,126 @@ impl Store {
             return Err(StorageError::ThreadNotFound(thread_id));
         }
         Ok(())
+    }
+
+    pub fn auto_title_enabled(&self) -> Result<bool> {
+        let value: Option<String> = self
+            .conn
+            .query_row("SELECT value FROM meta WHERE key = 'auto_title_enabled'", [], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        Ok(value.as_deref() != Some("false"))
+    }
+
+    pub fn set_auto_title_enabled(&mut self, enabled: bool) -> Result<()> {
+        self.conn.execute("INSERT INTO meta(key, value) VALUES ('auto_title_enabled', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value", [if enabled { "true" } else { "false" }])?;
+        Ok(())
+    }
+
+    pub fn claim_auto_title(&mut self, thread_id: ThreadId, turn_id: TurnId) -> Result<Option<(String, String)>> {
+        if !self.auto_title_enabled()? {
+            return Ok(None);
+        }
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let claimed = tx.execute("UPDATE threads SET auto_title_attempted = 1 WHERE thread_id = ?1 AND title_source = 'auto' AND auto_title_attempted = 0 AND ?2 = (SELECT turn_id FROM turns WHERE thread_id = ?1 ORDER BY started_ms, rowid LIMIT 1) AND EXISTS (SELECT 1 FROM turns WHERE turn_id = ?2 AND status = 'completed')", params![thread_id.to_string(), turn_id.to_string()])?;
+        if claimed == 0 {
+            return Ok(None);
+        }
+        let mut user = String::new();
+        let mut reply = String::new();
+        {
+            let mut query =
+                tx.prepare("SELECT event_json FROM events WHERE thread_id = ?1 AND turn_id = ?2 ORDER BY thread_seq")?;
+            let rows = query.query_map(params![thread_id.to_string(), turn_id.to_string()], |row| {
+                row.get::<_, String>(0)
+            })?;
+            for row in rows {
+                let event: Event = serde_json::from_str(&row?)?;
+                match event.payload {
+                    EventPayload::UserMessage { text } if user.is_empty() => user = text,
+                    EventPayload::TextDelta { text } if reply.chars().count() < 1000 => {
+                        let remaining = 1000 - reply.chars().count();
+                        reply.extend(text.chars().take(remaining));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        tx.commit()?;
+        Ok((!user.trim().is_empty()).then_some((user, reply)))
+    }
+
+    pub fn apply_auto_title(&mut self, thread_id: ThreadId, title: String, now: i64) -> Result<Option<EventEnvelope>> {
+        let mut title = title;
+        self.redactor.redact_str(&mut title);
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if tx.execute(
+            "UPDATE threads SET title = ?2 WHERE thread_id = ?1 AND title_source = 'auto' AND auto_title_attempted = 1",
+            params![thread_id.to_string(), title],
+        )? == 0
+        {
+            return Ok(None);
+        }
+        let archived: bool = tx.query_row(
+            "SELECT archived FROM threads WHERE thread_id = ?1",
+            [thread_id.to_string()],
+            |row| row.get(0),
+        )?;
+        let event = append_in_tx(
+            &tx,
+            &self.redactor,
+            vec![NewEvent::new(
+                thread_id,
+                None,
+                now,
+                EventPayload::ThreadUpdated {
+                    title: Some(title),
+                    archived,
+                },
+            )],
+        )?
+        .remove(0);
+        tx.commit()?;
+        Ok(Some(event))
+    }
+
+    pub fn update_thread_command(
+        &mut self,
+        command_id: regia_protocol::ids::CommandId,
+        thread_id: ThreadId,
+        title: Option<String>,
+        archive: bool,
+        now: i64,
+    ) -> Result<CommandOutcome<EventEnvelope>> {
+        let method = if archive { "thread.archive" } else { "thread.rename" };
+        self.run_command(command_id, method, now, move |tx, redactor| {
+            let mut title = title;
+            if let Some(value) = title.as_mut() {
+                redactor.redact_str(value);
+            }
+            let updated = if archive {
+                tx.execute(
+                    "UPDATE threads SET archived = 1 WHERE thread_id = ?1",
+                    [thread_id.to_string()],
+                )?
+            } else {
+                tx.execute(
+                    "UPDATE threads SET title = ?2, title_source = 'user' WHERE thread_id = ?1",
+                    params![thread_id.to_string(), title],
+                )?
+            };
+            if updated == 0 {
+                return Err(StorageError::ThreadNotFound(thread_id));
+            }
+            let (title, archived): (Option<String>, bool) = tx.query_row(
+                "SELECT title, archived FROM threads WHERE thread_id = ?1",
+                [thread_id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            let event = NewEvent::new(thread_id, None, now, EventPayload::ThreadUpdated { title, archived });
+            Ok(append_in_tx(tx, redactor, vec![event])?.remove(0))
+        })
     }
 
     pub fn set_thread_title(&mut self, thread_id: ThreadId, title: Option<&str>) -> Result<()> {
@@ -1450,6 +1587,12 @@ impl Store {
         stored_info.permission_mode = self.redacted_opt(info.permission_mode.as_deref());
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute("INSERT INTO threads (thread_id, provider, cwd, title, status, created_ms, last_activity_ms, last_thread_seq, model, effort, permission_mode) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9, ?10)", params![info.thread_id.to_string(), info.provider, info.cwd, title, status_str(info.status), info.created_ms, info.last_activity_ms, stored_info.model, stored_info.effort, stored_info.permission_mode])?;
+        if info.title.as_deref().is_some_and(|title| !title.trim().is_empty()) {
+            tx.execute(
+                "UPDATE threads SET title_source = 'user' WHERE thread_id = ?1",
+                [info.thread_id.to_string()],
+            )?;
+        }
         let raw: String = tx.query_row(
             "SELECT workspace_id FROM threads WHERE thread_id = ?1",
             [info.thread_id.to_string()],

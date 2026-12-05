@@ -4,7 +4,8 @@
 //! 持久实体，只读 `AppView` 状态并派发动作。
 
 use gpui_kit::component::{
-    ActiveTheme as _, StyledExt as _, WindowExt as _, h_flex, kbd::Kbd, radio::RadioGroup, sheet::Sheet, v_flex,
+    ActiveTheme as _, StyledExt as _, WindowExt as _, h_flex, kbd::Kbd, radio::RadioGroup, sheet::Sheet,
+    switch::Switch, v_flex,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -49,6 +50,12 @@ fn build_sheet(sheet: Sheet, view: &Entity<AppView>, _window: &mut Window, cx: &
         view_for_language.update(cx, |view, cx| {
             view.set_language(*language, window, cx);
         });
+    };
+
+    let view_for_auto_title = view.clone();
+    let auto_title = state.auto_title_enabled;
+    let on_auto_title = move |enabled: &bool, _: &mut Window, cx: &mut App| {
+        view_for_auto_title.update(cx, |view, cx| view.set_auto_title(*enabled, cx));
     };
 
     let view_for_restart = view.clone();
@@ -98,6 +105,14 @@ fn build_sheet(sheet: Sheet, view: &Entity<AppView>, _window: &mut Window, cx: &
                         .child(shortcut_row(state.text("settings-shortcut-send"), shortcuts.send))
                         .child(shortcut_row(state.text("settings-shortcut-newline"), shortcuts.newline)),
                 )
+                .when_some(auto_title, |this, enabled| {
+                    this.child(
+                        Switch::new("settings-auto-title")
+                            .label(state.text("settings-auto-title"))
+                            .checked(enabled)
+                            .on_change(on_auto_title),
+                    )
+                })
                 .child(
                     gpui_kit::component::button::Button::new("settings-restart")
                         .outline()

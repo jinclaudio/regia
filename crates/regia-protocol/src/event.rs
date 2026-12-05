@@ -149,6 +149,10 @@ pub enum EventPayload {
     NativeSessionAssigned {
         native_session_id: NativeSessionId,
     },
+    ThreadUpdated {
+        title: Option<String>,
+        archived: bool,
+    },
     /// 本端不认识的 `type`（较新的 daemon 在同一 `major` 内追加的事件类型）。
     ///
     /// `raw` 是去除 `type` 后的整段 JSON；`type_name` 保留原始类型。
@@ -224,6 +228,10 @@ enum KnownPayload {
     NativeSessionAssigned {
         native_session_id: NativeSessionId,
     },
+    ThreadUpdated {
+        title: Option<String>,
+        archived: bool,
+    },
 }
 
 /// 已知类型的线格式字符串，顺序与 [`EventPayload::KNOWN_TAGS`] 一致。
@@ -243,6 +251,7 @@ fn known_tag(known: &KnownPayload) -> &'static str {
         KnownPayload::Error { .. } => "error",
         KnownPayload::NativeEvent { .. } => "native_event",
         KnownPayload::NativeSessionAssigned { .. } => "native_session_assigned",
+        KnownPayload::ThreadUpdated { .. } => "thread_updated",
     }
 }
 
@@ -288,6 +297,7 @@ impl From<KnownPayload> for EventPayload {
             KnownPayload::TurnEnd { outcome, reason } => EventPayload::TurnEnd { outcome, reason },
             KnownPayload::Error { code, detail } => EventPayload::Error { code, detail },
             KnownPayload::NativeEvent { provider, raw } => EventPayload::NativeEvent { provider, raw },
+            KnownPayload::ThreadUpdated { title, archived } => EventPayload::ThreadUpdated { title, archived },
             KnownPayload::NativeSessionAssigned { native_session_id } => {
                 EventPayload::NativeSessionAssigned { native_session_id }
             }
@@ -338,6 +348,7 @@ impl From<EventPayload> for KnownPayload {
             EventPayload::TurnEnd { outcome, reason } => KnownPayload::TurnEnd { outcome, reason },
             EventPayload::Error { code, detail } => KnownPayload::Error { code, detail },
             EventPayload::NativeEvent { provider, raw } => KnownPayload::NativeEvent { provider, raw },
+            EventPayload::ThreadUpdated { title, archived } => KnownPayload::ThreadUpdated { title, archived },
             EventPayload::NativeSessionAssigned { native_session_id } => {
                 KnownPayload::NativeSessionAssigned { native_session_id }
             }
@@ -365,6 +376,7 @@ impl EventPayload {
         "error",
         "native_event",
         "native_session_assigned",
+        "thread_updated",
     ];
 
     /// 事件的机器可读类型名，与线格式的 `type` 字段一致。
@@ -384,6 +396,7 @@ impl EventPayload {
             EventPayload::Error { .. } => "error",
             EventPayload::NativeEvent { .. } => "native_event",
             EventPayload::NativeSessionAssigned { .. } => "native_session_assigned",
+            EventPayload::ThreadUpdated { .. } => "thread_updated",
             EventPayload::Unknown { type_name, .. } => type_name,
         }
     }

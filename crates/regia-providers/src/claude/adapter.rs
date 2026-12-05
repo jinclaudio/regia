@@ -427,7 +427,13 @@ fn parse_claude_models(value: &Value) -> Vec<regia_protocol::methods::ProviderMo
         else {
             continue;
         };
-        let suffix = if alias.contains("[1m]") && !resolved.contains("[1m]") {
+        let long_context = alias.contains("[1m]")
+            || resolved.contains("[1m]")
+            || entry
+                .get("displayName")
+                .and_then(Value::as_str)
+                .is_some_and(|name| name.contains("[1m]"));
+        let suffix = if long_context && !resolved.contains("[1m]") {
             "[1m]"
         } else {
             ""
@@ -455,7 +461,7 @@ fn parse_claude_models(value: &Value) -> Vec<regia_protocol::methods::ProviderMo
             display.push(' ');
             display.push_str(&version);
         }
-        if alias.contains("[1m]") && !display.contains("[1m]") {
+        if long_context && !display.contains("[1m]") {
             display.push_str(" [1m]");
         }
         models.push(regia_protocol::methods::ProviderModel {
@@ -473,6 +479,18 @@ fn parse_claude_models(value: &Value) -> Vec<regia_protocol::methods::ProviderMo
                 .collect(),
             default_effort: None,
         });
+    }
+    if let Some(position) = models
+        .iter()
+        .position(|model| model.id.starts_with("claude-fable-") && model.id.ends_with("[1m]"))
+        && !models
+            .iter()
+            .any(|model| model.id.starts_with("claude-fable-") && !model.id.ends_with("[1m]"))
+        && let Some(fallback) = fallback_models()
+            .into_iter()
+            .find(|model| model.id == "claude-fable-5-2")
+    {
+        models.insert(position, fallback);
     }
     models
 }
@@ -1040,6 +1058,22 @@ impl Drop for ClaudeSession {
 #[cfg(test)]
 mod permission_mode_tests {
     use super::*;
+
+    #[test]
+    fn fable_long_context_without_standard_gets_standard_fallback() {
+        let models = parse_claude_models(&serde_json::json!([
+            {"value":"fable", "resolvedModel":"claude-fable-5-2", "displayName":"Fable 5.2 [1m]"}
+        ]));
+        assert_eq!(
+            models.iter().map(|model| model.id.as_str()).collect::<Vec<_>>(),
+            ["claude-fable-5-2", "claude-fable-5-2[1m]"]
+        );
+        let both = parse_claude_models(&serde_json::json!([
+            {"value":"fable", "resolvedModel":"claude-fable-5-2", "displayName":"Fable"},
+            {"value":"fable[1m]", "resolvedModel":"claude-fable-5-2", "displayName":"Fable [1m]"}
+        ]));
+        assert_eq!(both.len(), 2);
+    }
 
     #[test]
     fn parse_models_resolves_aliases_and_preserves_long_context() {

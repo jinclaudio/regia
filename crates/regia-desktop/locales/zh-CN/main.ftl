@@ -165,8 +165,15 @@ permission-default-desc = 沿用 Agent 的权限设置
 permission-unknown = 未知模式
 permission-unknown-desc = 由 Agent 提供
 model-picker-search = 搜索模型…
-model-picker-locked = 已有会话不能更换 Agent
+model-picker-locked = 已有会话不能更换 Agent。新建会话可选择其他 Agent。
 model-picker-old = 旧模型（{ $count }）
 model-desc-opus = 能力强，适合复杂任务
 model-desc-sonnet = 日常任务的快速选择
 model-desc-fable = 适合最复杂的长任务
+
+settings-auto-title = 自动命名新会话
+thread-rename = 重命名
+thread-archive = 归档
+thread-archive-confirm = 归档此会话？
+thread-archive-confirm-action = 归档
+thread-more = 更多操作

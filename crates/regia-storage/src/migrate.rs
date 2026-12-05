@@ -14,6 +14,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0002_create_reservations.sql"),
     include_str!("../migrations/0003_workspaces.sql"),
     include_str!("../migrations/0004_permission_mode.sql"),
+    include_str!("../migrations/0005_thread_metadata.sql"),
 ];
 
 /// 本构建支持的 schema 版本。
