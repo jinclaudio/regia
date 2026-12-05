@@ -208,6 +208,7 @@ fn capability_wire_format_matches_provider_list_strings() {
     );
     // provider.list 的 provider info 也能直接承载这些字符串。
     let info = regia_protocol::methods::ProviderInfo {
+        permission_modes: Vec::new(),
         models: Vec::new(),
         id: "fake".to_owned(),
         available: true,

@@ -445,6 +445,7 @@ async fn real_daemon_permission_cross_client_and_restart() {
         .send(UiCommand::CreateThread {
             model: None,
             effort: None,
+            permission_mode: None,
             command_id: regia_protocol::ids::CommandId::new(),
             provider: "fake".into(),
             cwd: fixture.root.display().to_string(),
@@ -464,6 +465,7 @@ async fn real_daemon_permission_cross_client_and_restart() {
     assert!(state.dispatch_command(UiCommand::SendMessage {
         model: None,
         effort: None,
+        permission_mode: None,
         command_id: CommandId::new(),
         thread_id: thread,
         text: "hello".into()
@@ -703,6 +705,7 @@ async fn desktop_retries_same_command_after_lost_rpc_response() {
         .send(UiCommand::CreateThread {
             model: None,
             effort: None,
+            permission_mode: None,
             command_id: regia_protocol::ids::CommandId::new(),
             provider: "fake".into(),
             cwd: fixture.root.display().to_string(),
@@ -714,6 +717,7 @@ async fn desktop_retries_same_command_after_lost_rpc_response() {
     let command = UiCommand::SendMessage {
         model: None,
         effort: None,
+        permission_mode: None,
         command_id: CommandId::new(),
         thread_id,
         text: "retry once".into(),
@@ -805,6 +809,7 @@ async fn desktop_replays_truncated_event_after_daemon_restart() {
         .send(UiCommand::CreateThread {
             model: None,
             effort: None,
+            permission_mode: None,
             command_id: regia_protocol::ids::CommandId::new(),
             provider: "fake".into(),
             cwd: fixture.root.display().to_string(),
@@ -885,6 +890,7 @@ async fn desktop_replays_truncated_event_after_daemon_restart() {
     assert!(state.dispatch_command(UiCommand::SendMessage {
         model: None,
         effort: None,
+        permission_mode: None,
         command_id: CommandId::new(),
         thread_id,
         text: "after recovery".into(),
@@ -937,6 +943,7 @@ async fn real_daemon_projects_streamed_text() {
         .send(UiCommand::CreateThread {
             model: None,
             effort: None,
+            permission_mode: None,
             command_id: regia_protocol::ids::CommandId::new(),
             provider: "fake".into(),
             cwd: fixture.root.display().to_string(),
@@ -948,6 +955,7 @@ async fn real_daemon_projects_streamed_text() {
     assert!(state.dispatch_command(UiCommand::SendMessage {
         model: None,
         effort: None,
+        permission_mode: None,
         command_id: CommandId::new(),
         thread_id: thread,
         text: "hello".into()
@@ -988,6 +996,7 @@ async fn real_daemon_cancels_waiting_permission() {
         .send(UiCommand::CreateThread {
             model: None,
             effort: None,
+            permission_mode: None,
             command_id: regia_protocol::ids::CommandId::new(),
             provider: "fake".into(),
             cwd: fixture.root.display().to_string(),
@@ -999,6 +1008,7 @@ async fn real_daemon_cancels_waiting_permission() {
     assert!(state.dispatch_command(UiCommand::SendMessage {
         model: None,
         effort: None,
+        permission_mode: None,
         command_id: CommandId::new(),
         thread_id: thread,
         text: "cancel me".into()
@@ -1055,6 +1065,7 @@ async fn real_daemon_recovers_interrupted_permission_turn() {
         .send(UiCommand::CreateThread {
             model: None,
             effort: None,
+            permission_mode: None,
             command_id: regia_protocol::ids::CommandId::new(),
             provider: "fake".into(),
             cwd: fixture.root.display().to_string(),
@@ -1066,6 +1077,7 @@ async fn real_daemon_recovers_interrupted_permission_turn() {
     assert!(state.dispatch_command(UiCommand::SendMessage {
         model: None,
         effort: None,
+        permission_mode: None,
         command_id: CommandId::new(),
         thread_id,
         text: "interrupt me".into(),
@@ -1189,6 +1201,7 @@ async fn desktop_retries_create_with_same_id_after_lost_response() {
     let command = UiCommand::CreateThread {
         model: None,
         effort: None,
+        permission_mode: None,
         command_id: CommandId::new(),
         provider: "fake".into(),
         cwd: fixture.root.display().to_string(),
@@ -1396,6 +1409,7 @@ async fn initial_subscription_recovers_metadata_after_startup_reads_fail() {
             &ThreadCreateParams {
                 model: None,
                 effort: None,
+                permission_mode: None,
                 command_id: CommandId::new(),
                 provider: "fake".into(),
                 cwd: fixture.root.display().to_string(),

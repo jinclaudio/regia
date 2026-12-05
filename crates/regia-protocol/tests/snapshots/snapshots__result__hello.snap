@@ -5,7 +5,7 @@ expression: "HelloResult\n{\n    protocol: ProtocolVersion::CURRENT, daemon_vers
 {
   "protocol": {
     "major": 0,
-    "minor": 4
+    "minor": 5
   },
   "daemon_version": "0.0.1",
   "host_id": "01930000-0000-7000-8000-000000000005",

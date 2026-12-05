@@ -33,6 +33,7 @@ pub enum UiCommand {
         title: Option<String>,
         model: Option<String>,
         effort: Option<String>,
+        permission_mode: Option<String>,
     },
     SendMessage {
         command_id: CommandId,
@@ -40,6 +41,7 @@ pub enum UiCommand {
         text: String,
         model: Option<String>,
         effort: Option<String>,
+        permission_mode: Option<String>,
     },
     CancelTurn {
         command_id: CommandId,
@@ -221,6 +223,8 @@ pub struct AppState {
     pub collapsed_workspaces: HashSet<regia_protocol::ids::WorkspaceId>,
     pub draft_model: Option<String>,
     pub draft_effort: Option<String>,
+    pub draft_permission_mode: Option<String>,
+    pub permission_modes: HashMap<ThreadId, Option<String>>,
     pub agent_options: HashMap<ThreadId, (Option<String>, Option<String>)>,
     /// 上一次动作的错误，设置页与状态栏显示。
     pub last_error: Option<ProtocolError>,
@@ -264,6 +268,8 @@ impl AppState {
             collapsed_workspaces: HashSet::new(),
             draft_model: None,
             draft_effort: None,
+            draft_permission_mode: None,
+            permission_modes: HashMap::new(),
             agent_options: HashMap::new(),
             last_error: None,
             draft_provider: "claude_code".into(),
@@ -974,6 +980,9 @@ impl AppState {
             UiEvent::Threads(threads) => {
                 self.threads_loaded = true;
                 for thread in &threads {
+                    self.permission_modes
+                        .entry(thread.thread_id)
+                        .or_insert_with(|| thread.permission_mode.clone());
                     self.agent_options
                         .entry(thread.thread_id)
                         .or_insert_with(|| (thread.model.clone(), thread.effort.clone()));
@@ -993,6 +1002,8 @@ impl AppState {
                 if self.view.selected() != Some(info.thread_id) {
                     self.discard_pending_renders();
                 }
+                self.permission_modes
+                    .insert(info.thread_id, info.permission_mode.clone());
                 self.agent_options
                     .insert(info.thread_id, (info.model.clone(), info.effort.clone()));
                 self.view.upsert_thread(info.clone());
@@ -1333,6 +1344,7 @@ async fn handle_command(backend: &Arc<dyn Backend>, command: UiCommand, send: &i
             title,
             model,
             effort,
+            permission_mode,
         } => {
             let command = UiCommand::CreateThread {
                 command_id,
@@ -1341,8 +1353,10 @@ async fn handle_command(backend: &Arc<dyn Backend>, command: UiCommand, send: &i
                 title: title.clone(),
                 model: model.clone(),
                 effort: effort.clone(),
+                permission_mode: permission_mode.clone(),
             };
             let params = ThreadCreateParams {
+                permission_mode,
                 model,
                 effort,
                 command_id,
@@ -1365,6 +1379,7 @@ async fn handle_command(backend: &Arc<dyn Backend>, command: UiCommand, send: &i
             text,
             model,
             effort,
+            permission_mode,
         } => {
             let command = UiCommand::SendMessage {
                 command_id,
@@ -1372,8 +1387,10 @@ async fn handle_command(backend: &Arc<dyn Backend>, command: UiCommand, send: &i
                 text: text.clone(),
                 model: model.clone(),
                 effort: effort.clone(),
+                permission_mode: permission_mode.clone(),
             };
             let params = ThreadSendParams {
+                permission_mode,
                 model,
                 effort,
                 command_id,
@@ -1606,6 +1623,7 @@ mod tests {
             title: None,
             model: None,
             effort: None,
+            permission_mode: None,
         };
         let first = create();
         assert!(state.dispatch_command(first.clone()));
@@ -1707,6 +1725,7 @@ mod tests {
                 title: None,
                 model: None,
                 effort: None,
+                permission_mode: None,
             },
             UiCommand::CancelTurn {
                 command_id: CommandId::new(),
@@ -1735,6 +1754,7 @@ mod tests {
                     title: None,
                     model: None,
                     effort: None,
+                    permission_mode: None,
                 }));
             }
             assert_eq!(state.retry_command().unwrap(), command);
@@ -1910,6 +1930,7 @@ mod tests {
             workspace_id: None,
             model: None,
             effort: None,
+            permission_mode: None,
             thread_id,
             provider: provider.into(),
             cwd: "/tmp/project".into(),
@@ -2589,6 +2610,26 @@ mod tests {
     }
 
     #[test]
+    fn permission_mode_is_preserved_in_thread_state() {
+        let backend = Arc::new(MockBackend::spawn(MockOptions::instant(MockScript::TextOnly)));
+        let (mut state, _) = AppState::new(backend);
+        let thread_id = ThreadId::new();
+        let mut thread = info(thread_id, "codex");
+        thread.permission_mode = Some("read-only".into());
+        state.apply_ui_event(UiEvent::ThreadCreated(thread.clone()));
+        assert_eq!(
+            state.permission_modes.get(&thread_id).and_then(Option::as_deref),
+            Some("read-only")
+        );
+        state.permission_modes.insert(thread_id, Some("ask".into()));
+        state.apply_ui_event(UiEvent::Threads(vec![thread]));
+        assert_eq!(
+            state.permission_modes.get(&thread_id).and_then(Option::as_deref),
+            Some("ask")
+        );
+    }
+
+    #[test]
     fn subscribe_params_carry_cursor() {
         assert_eq!(subscribe_params(None).after_host_seq, None);
         assert_eq!(subscribe_params(Some(42)).after_host_seq, Some(42));
@@ -2597,6 +2638,7 @@ mod tests {
     #[test]
     fn provider_rows_show_version() {
         let providers = vec![ProviderInfo {
+            permission_modes: Vec::new(),
             models: Vec::new(),
             id: "claude_code".into(),
             available: true,
@@ -2638,6 +2680,7 @@ mod tests {
                 .create_thread(ThreadCreateParams {
                     model: None,
                     effort: None,
+                    permission_mode: None,
                     command_id: CommandId::new(),
                     provider: "claude_code".into(),
                     cwd: "/tmp".into(),
@@ -2668,6 +2711,7 @@ mod tests {
                 .create_thread(ThreadCreateParams {
                     model: None,
                     effort: None,
+                    permission_mode: None,
                     command_id: CommandId::new(),
                     provider: "codex".into(),
                     cwd: "/tmp".into(),
@@ -2691,6 +2735,7 @@ mod tests {
                 .send(ThreadSendParams {
                     model: None,
                     effort: None,
+                    permission_mode: None,
                     command_id: CommandId::new(),
                     thread_id: thread.thread_id,
                     text: "hello".into(),

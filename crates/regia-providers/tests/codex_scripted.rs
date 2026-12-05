@@ -2544,12 +2544,67 @@ async fn turn_start_passes_model_and_effort_to_app_server() {
 async fn model_catalog_comes_from_app_server() {
     let (_temp, case) = with_cwd(
         "model-list",
-        json!({"models": [{"model":"test-model","isDefault":true,"supportedReasoningEfforts":[{"reasoningEffort":"low"},{"reasoningEffort":"high"}],"defaultReasoningEffort":"high"}]}),
+        json!({"models": [{"model":"test-model","displayName":"Test Model","isDefault":true,"supportedReasoningEfforts":[{"reasoningEffort":"low"},{"reasoningEffort":"high"}],"defaultReasoningEffort":"high"}]}),
     );
     let models = case.adapter().models().await;
     assert_eq!(models.len(), 1);
     assert_eq!(models[0].id, "test-model");
+    assert_eq!(models[0].display_name.as_deref(), Some("Test Model"));
     assert!(models[0].is_default);
     assert_eq!(models[0].efforts, ["low", "high"]);
     assert_eq!(models[0].default_effort.as_deref(), Some("high"));
+}
+
+#[tokio::test]
+async fn permission_presets_are_sent_to_codex() {
+    for (mode, approval, sandbox) in [
+        ("read-only", "never", "readOnly"),
+        ("ask", "on-request", "workspaceWrite"),
+        ("auto-edit", "never", "workspaceWrite"),
+        ("full-access", "never", "dangerFullAccess"),
+    ] {
+        let (_temp, case) = with_cwd(mode, json!({"turns": [{"match": "hello"}]}));
+        let mut context = regia_providers::SessionContext::new(case.cwd());
+        context.permission_mode = Some(mode.into());
+        let session = case.adapter().start_session(context).await.unwrap();
+        let start = case.wait_for_sent(|frame| frame["method"] == "thread/start").await;
+        assert_eq!(start["params"]["approvalPolicy"], approval);
+        assert_eq!(start["params"]["approvalsReviewer"], "user");
+        let expected_sandbox = match mode {
+            "read-only" => "read-only",
+            "full-access" => "danger-full-access",
+            _ => "workspace-write",
+        };
+        assert_eq!(start["params"]["sandbox"], expected_sandbox);
+        let mut input = regia_providers::TurnInput::new("hello");
+        input.permission_mode = Some(mode.into());
+        session.send(regia_protocol::TurnId::new(), input).await.unwrap();
+        let frame = case.wait_for_sent(|frame| frame["method"] == "turn/start").await;
+        assert_eq!(frame["params"]["approvalPolicy"], approval);
+        assert_eq!(frame["params"]["approvalsReviewer"], "user");
+        assert_eq!(frame["params"]["sandboxPolicy"]["type"], sandbox);
+        session.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn default_mode_resolves_fresh_native_settings_on_resume() {
+    let (_temp, case) = with_cwd(
+        "default-mode",
+        json!({"threadDefaults": {
+            "approvalPolicy": "on-request", "approvalsReviewer": "user",
+            "sandbox": {"type": "readOnly", "networkAccess": false}
+        }}),
+    );
+    let mut context = regia_providers::SessionContext::new(case.cwd())
+        .resume_from(regia_protocol::NativeSessionId("existing-session".into()));
+    context.permission_mode = Some("default".into());
+    let session = case.adapter().resume_session(context).await.unwrap();
+    let start = case.wait_for_sent(|frame| frame["method"] == "thread/start").await;
+    assert_eq!(start["params"]["ephemeral"], true);
+    let resume = case.wait_for_sent(|frame| frame["method"] == "thread/resume").await;
+    assert_eq!(resume["params"]["approvalPolicy"], "on-request");
+    assert_eq!(resume["params"]["approvalsReviewer"], "user");
+    assert_eq!(resume["params"]["sandbox"], "read-only");
+    session.close().await.unwrap();
 }

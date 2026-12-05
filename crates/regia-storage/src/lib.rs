@@ -215,6 +215,7 @@ fn row_to_thread(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadInfo> {
         workspace_id: row.get::<_, Option<String>>(9)?.map(|s| parse_uuid(&s)).transpose()?,
         model: row.get(10)?,
         effort: row.get(11)?,
+        permission_mode: row.get(12)?,
         thread_id: parse_uuid(&row.get::<_, String>(0)?)?,
         provider: row.get(1)?,
         cwd: row.get(2)?,
@@ -231,7 +232,7 @@ const THREAD_COLUMNS: &str = "t.thread_id, t.provider, t.cwd, t.title, t.status,
      t.last_activity_ms, t.last_thread_seq, \
      (SELECT turn_id FROM turns \
        WHERE turns.thread_id = t.thread_id AND turns.status = 'running' \
-       ORDER BY turns.started_ms DESC LIMIT 1), t.workspace_id, t.model, t.effort";
+       ORDER BY turns.started_ms DESC LIMIT 1), t.workspace_id, t.model, t.effort, t.permission_mode";
 
 fn row_to_envelope(row: &rusqlite::Row<'_>) -> rusqlite::Result<EventEnvelope> {
     let event_json: String = row.get(5)?;
@@ -794,8 +795,8 @@ impl Store {
         let title = self.redacted_opt(info.title.as_deref());
         self.conn.execute(
             "INSERT INTO threads
-                (thread_id, provider, cwd, title, status, created_ms, last_activity_ms, last_thread_seq, model, effort)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9)",
+                (thread_id, provider, cwd, title, status, created_ms, last_activity_ms, last_thread_seq, model, effort, permission_mode)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9, ?10)",
             params![
                 info.thread_id.to_string(),
                 info.provider,
@@ -805,7 +806,8 @@ impl Store {
                 info.created_ms,
                 info.last_activity_ms,
                 self.redacted_opt(info.model.as_deref()),
-                self.redacted_opt(info.effort.as_deref())
+                self.redacted_opt(info.effort.as_deref()),
+                self.redacted_opt(info.permission_mode.as_deref())
             ],
         )?;
         Ok(())
@@ -822,6 +824,15 @@ impl Store {
         self.conn.execute(
             "UPDATE threads SET model = COALESCE(?2, model), effort = COALESCE(?3, effort) WHERE thread_id = ?1",
             params![thread_id.to_string(), model, effort],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_thread_permission_mode(&mut self, thread_id: ThreadId, mode: Option<&str>) -> Result<()> {
+        let mode = self.redacted_opt(mode);
+        self.conn.execute(
+            "UPDATE threads SET permission_mode = COALESCE(?2, permission_mode) WHERE thread_id = ?1",
+            params![thread_id.to_string(), mode],
         )?;
         Ok(())
     }
@@ -1436,8 +1447,9 @@ impl Store {
         stored_info.title = title.clone();
         stored_info.model = self.redacted_opt(info.model.as_deref());
         stored_info.effort = self.redacted_opt(info.effort.as_deref());
+        stored_info.permission_mode = self.redacted_opt(info.permission_mode.as_deref());
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute("INSERT INTO threads (thread_id, provider, cwd, title, status, created_ms, last_activity_ms, last_thread_seq, model, effort) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9)", params![info.thread_id.to_string(), info.provider, info.cwd, title, status_str(info.status), info.created_ms, info.last_activity_ms, stored_info.model, stored_info.effort])?;
+        tx.execute("INSERT INTO threads (thread_id, provider, cwd, title, status, created_ms, last_activity_ms, last_thread_seq, model, effort, permission_mode) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9, ?10)", params![info.thread_id.to_string(), info.provider, info.cwd, title, status_str(info.status), info.created_ms, info.last_activity_ms, stored_info.model, stored_info.effort, stored_info.permission_mode])?;
         let raw: String = tx.query_row(
             "SELECT workspace_id FROM threads WHERE thread_id = ?1",
             [info.thread_id.to_string()],

@@ -20,6 +20,8 @@ pub struct SessionContext {
     /// Optional model and reasoning effort for this process.
     pub model: Option<String>,
     pub effort: Option<String>,
+    /// Provider-native permission mode, if explicitly selected.
+    pub permission_mode: Option<String>,
 }
 
 impl SessionContext {
@@ -31,6 +33,7 @@ impl SessionContext {
             title: None,
             model: None,
             effort: None,
+            permission_mode: None,
         }
     }
 

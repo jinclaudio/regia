@@ -15,6 +15,7 @@ async fn command_id_replays_known_failures_after_environment_changes() {
     let params = ThreadCreateParams {
         model: None,
         effort: None,
+        permission_mode: None,
         command_id: CommandId::new(),
         provider: "fake".into(),
         cwd: cwd.to_string_lossy().into(),
@@ -96,6 +97,7 @@ async fn unavailable_provider_error_replays_after_restart() {
     let params = ThreadCreateParams {
         model: None,
         effort: None,
+        permission_mode: None,
         command_id: CommandId::new(),
         provider: "fake".into(),
         cwd: dir.path().to_string_lossy().into(),
@@ -211,6 +213,7 @@ async fn command_id_replays_success_without_duplicate_side_effects() {
     let create = ThreadCreateParams {
         model: None,
         effort: None,
+        permission_mode: None,
         command_id: CommandId::new(),
         provider: "fake".into(),
         cwd: dir.path().to_string_lossy().into(),
@@ -222,6 +225,7 @@ async fn command_id_replays_success_without_duplicate_side_effects() {
     let send = ThreadSendParams {
         model: None,
         effort: None,
+        permission_mode: None,
         command_id: CommandId::new(),
         thread_id: first.thread.thread_id,
         text: "hello".into(),
@@ -406,6 +410,7 @@ async fn pending_command_after_side_effect_is_not_replayed_after_restart() {
     let params = ThreadSendParams {
         model: None,
         effort: None,
+        permission_mode: None,
         command_id: CommandId::new(),
         thread_id: thread.thread_id,
         text: "once".into(),
@@ -453,6 +458,7 @@ async fn concurrent_identical_commands_replay_the_same_result() {
     let params = ThreadCreateParams {
         model: None,
         effort: None,
+        permission_mode: None,
         command_id: CommandId::new(),
         provider: "fake".into(),
         cwd: dir.path().to_string_lossy().into(),
@@ -474,6 +480,7 @@ async fn known_pre_execution_failure_replays_original_error() {
     let mut params = ThreadCreateParams {
         model: None,
         effort: None,
+        permission_mode: None,
         command_id: CommandId::new(),
         provider: "fake".into(),
         cwd: dir.path().join("missing").to_string_lossy().into(),
@@ -493,6 +500,7 @@ async fn restart_before_create_commit_replays_failure_without_thread() {
     let params = ThreadCreateParams {
         model: None,
         effort: None,
+        permission_mode: None,
         command_id: id,
         provider: "fake".into(),
         cwd: dir.path().display().to_string(),
@@ -526,6 +534,7 @@ async fn restart_after_create_commit_replays_same_thread() {
     let params = ThreadCreateParams {
         model: None,
         effort: None,
+        permission_mode: None,
         command_id: id,
         provider: "fake".into(),
         cwd: dir.path().display().to_string(),
@@ -538,6 +547,7 @@ async fn restart_after_create_commit_replays_same_thread() {
             workspace_id: None,
             model: None,
             effort: None,
+            permission_mode: None,
             thread_id,
             provider: "fake".into(),
             cwd: params.cwd.clone(),
@@ -589,6 +599,7 @@ async fn claude_selection_restarts_and_resumes_with_requested_flags() {
             text: text.into(),
             model: Some(model.into()),
             effort: Some(effort.into()),
+            permission_mode: None,
         };
         let turn = core.send(thread.thread_id, input).await.unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
@@ -614,5 +625,33 @@ async fn claude_selection_restarts_and_resumes_with_requested_flags() {
         .unwrap();
     assert_eq!(saved.model.as_deref(), Some("opus"));
     assert_eq!(saved.effort.as_deref(), Some("high"));
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn invalid_permission_mode_failure_is_replayed() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = Core::open(dir.path().join("db"), vec![Arc::new(FakeAdapter::new())])
+        .await
+        .unwrap();
+    let thread = core.create_thread("fake", dir.path().to_owned(), None).await.unwrap();
+    let params = ThreadSendParams {
+        command_id: CommandId::new(),
+        thread_id: thread.thread_id,
+        text: "hello".into(),
+        model: None,
+        effort: None,
+        permission_mode: Some("invalid".into()),
+    };
+    let first = core.send_command(params.clone()).await.unwrap_err();
+    let second = core.send_command(params).await.unwrap_err();
+    assert_eq!(
+        first.downcast_ref::<regia_protocol::ProtocolError>(),
+        second.downcast_ref::<regia_protocol::ProtocolError>()
+    );
+    assert_eq!(
+        first.downcast_ref::<regia_protocol::ProtocolError>().unwrap().kind,
+        regia_protocol::ErrorKind::InvalidParams
+    );
     core.shutdown().await.unwrap();
 }

@@ -490,6 +490,7 @@ impl Backend for MockBackend {
 fn seed(inner: &Arc<MockInner>) {
     for index in 0..inner.options.seeded_threads {
         let params = ThreadCreateParams {
+            permission_mode: None,
             model: None,
             effort: None,
             command_id: CommandId::new(),
@@ -514,7 +515,13 @@ async fn dispatch(inner: &Arc<MockInner>, command: Command) {
                 protocol: ProtocolVersion::CURRENT,
                 daemon_version: format!("mock-{}", env!("CARGO_PKG_VERSION")),
                 host_id: inner.host_id,
-                capabilities: vec!["thread.send".into(), "events.page".into(), "mock.disconnect".into()],
+                capabilities: vec![
+                    "thread.send".into(),
+                    "events.page".into(),
+                    "mock.disconnect".into(),
+                    "agent_selection".into(),
+                    "permission_modes".into(),
+                ],
             }));
         }
         Command::Create(params, tx) => {
@@ -554,6 +561,14 @@ async fn dispatch(inner: &Arc<MockInner>, command: Command) {
             let _ = tx.send(Ok(ProviderListResult {
                 providers: vec![
                     ProviderInfo {
+                        permission_modes: ["default", "manual", "plan", "bypassPermissions"]
+                            .iter()
+                            .map(|id| regia_protocol::methods::ProviderPermissionMode {
+                                id: (*id).into(),
+                                is_default: *id == "default",
+                                dangerous: *id == "bypassPermissions",
+                            })
+                            .collect(),
                         models: Vec::new(),
                         id: "claude_code".into(),
                         available: true,
@@ -562,6 +577,14 @@ async fn dispatch(inner: &Arc<MockInner>, command: Command) {
                         unavailable_reason: None,
                     },
                     ProviderInfo {
+                        permission_modes: ["default", "read-only", "ask", "auto-edit", "full-access"]
+                            .iter()
+                            .map(|id| regia_protocol::methods::ProviderPermissionMode {
+                                id: (*id).into(),
+                                is_default: *id == "default",
+                                dangerous: *id == "full-access",
+                            })
+                            .collect(),
                         models: Vec::new(),
                         id: "codex".into(),
                         available: true,
@@ -641,6 +664,7 @@ fn create_thread(inner: &MockInner, params: ThreadCreateParams) -> Result<Thread
         workspace_id: None,
         model: params.model,
         effort: params.effort,
+        permission_mode: params.permission_mode,
         thread_id,
         provider: params.provider,
         cwd: params.cwd,
@@ -710,6 +734,9 @@ fn send(inner: &Arc<MockInner>, params: ThreadSendParams) -> Result<ThreadSendRe
         let index = state.by_id[&params.thread_id];
         state.threads[index].cancel = Some(cancel.clone());
         state.threads[index].active_turn = Some(turn_id);
+        if params.permission_mode.is_some() {
+            state.threads[index].info.permission_mode = params.permission_mode.clone();
+        }
     }
     inner.set_status(params.thread_id, ThreadStatus::Running, Some(turn_id));
     inner.record(
@@ -1095,6 +1122,7 @@ mod tests {
                 .send(ThreadSendParams {
                     model: None,
                     effort: None,
+                    permission_mode: None,
                     command_id,
                     thread_id,
                     text: "é".repeat(524_289),
@@ -1113,6 +1141,7 @@ mod tests {
                 .send(ThreadSendParams {
                     model: None,
                     effort: None,
+                    permission_mode: None,
                     command_id,
                     thread_id,
                     text: "é".repeat(524_288),
@@ -1230,6 +1259,7 @@ mod tests {
         ThreadCreateParams {
             model: None,
             effort: None,
+            permission_mode: None,
             command_id: CommandId::new(),
             provider: provider.into(),
             cwd: "/tmp/project".into(),
@@ -1250,6 +1280,7 @@ mod tests {
             .send(ThreadSendParams {
                 model: None,
                 effort: None,
+                permission_mode: None,
                 command_id: CommandId::new(),
                 thread_id,
                 text: "run".into(),
@@ -1349,6 +1380,7 @@ mod tests {
                 .send(ThreadSendParams {
                     model: None,
                     effort: None,
+                    permission_mode: None,
                     command_id: CommandId::new(),
                     thread_id,
                     text: "run".into(),
@@ -1417,6 +1449,7 @@ mod tests {
                 .send(ThreadSendParams {
                     model: None,
                     effort: None,
+                    permission_mode: None,
                     command_id: CommandId::new(),
                     thread_id,
                     text: "long".into(),
@@ -1466,6 +1499,7 @@ mod tests {
                 .send(ThreadSendParams {
                     model: None,
                     effort: None,
+                    permission_mode: None,
                     command_id: CommandId::new(),
                     thread_id,
                     text: "first".into(),
@@ -1499,6 +1533,7 @@ mod tests {
                 .send(ThreadSendParams {
                     model: None,
                     effort: None,
+                    permission_mode: None,
                     command_id: CommandId::new(),
                     thread_id,
                     text: "second".into(),
@@ -1539,6 +1574,7 @@ mod tests {
                 .send(ThreadSendParams {
                     model: None,
                     effort: None,
+                    permission_mode: None,
                     command_id: CommandId::new(),
                     thread_id,
                     text: "hi".into(),
@@ -1614,6 +1650,7 @@ mod tests {
                 .send(ThreadSendParams {
                     model: None,
                     effort: None,
+                    permission_mode: None,
                     command_id: CommandId::new(),
                     thread_id,
                     text: "run".into(),
@@ -1672,6 +1709,7 @@ mod tests {
             let send = ThreadSendParams {
                 model: None,
                 effort: None,
+                permission_mode: None,
                 command_id: CommandId::new(),
                 thread_id: first.thread.thread_id,
                 text: "hello".into(),

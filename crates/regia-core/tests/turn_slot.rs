@@ -40,6 +40,7 @@ async fn exercise(adapter: Arc<dyn ProviderAdapter>, dir: &std::path::Path, prov
     let params = ThreadSendParams {
         model: None,
         effort: None,
+        permission_mode: None,
         command_id: CommandId::new(),
         thread_id: thread.thread_id,
         text: "next".into(),
@@ -155,6 +156,7 @@ async fn codex_start_rejection_is_persisted_without_a_turn() {
     let params = ThreadSendParams {
         model: None,
         effort: None,
+        permission_mode: None,
         command_id: CommandId::new(),
         thread_id: thread.thread_id,
         text: "reject".into(),
@@ -213,6 +215,7 @@ async fn scripted_codex_overflow_fails_only_the_flooding_thread() {
     let params = ThreadSendParams {
         model: None,
         effort: None,
+        permission_mode: None,
         command_id: CommandId::new(),
         thread_id: thread.thread_id,
         text: "flood".into(),
@@ -241,6 +244,7 @@ async fn scripted_codex_overflow_fails_only_the_flooding_thread() {
     let retry = ThreadSendParams {
         model: None,
         effort: None,
+        permission_mode: None,
         command_id: CommandId::new(),
         thread_id: thread.thread_id,
         text: "normal".into(),

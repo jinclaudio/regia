@@ -191,6 +191,27 @@ fn complete_known_command(
     }
 }
 
+fn validate_permission_mode(provider: &str, mode: Option<&str>) -> Result<()> {
+    let Some(mode) = mode else { return Ok(()) };
+    let valid = match provider {
+        "claude-code" => matches!(
+            mode,
+            "default" | "manual" | "acceptEdits" | "auto" | "bypassPermissions" | "dontAsk" | "plan"
+        ),
+        "codex" => matches!(mode, "default" | "read-only" | "ask" | "auto-edit" | "full-access"),
+        _ => false,
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(
+            regia_protocol::ProtocolError::new(regia_protocol::ErrorKind::InvalidParams)
+                .param("reason", "invalid_permission_mode")
+                .into(),
+        )
+    }
+}
+
 fn provider_rejected_send(error: &ProviderError) -> bool {
     match error {
         ProviderError::Unsupported { .. }
@@ -214,6 +235,7 @@ struct ManagedSession {
     provider: String,
     model: Option<String>,
     effort: Option<String>,
+    permission_mode: Option<String>,
     session: Arc<Session>,
     task: tokio::task::JoinHandle<()>,
     shutting_down: Arc<std::sync::atomic::AtomicBool>,
@@ -344,7 +366,8 @@ impl Core {
     }
 
     pub async fn create_thread(&self, provider: &str, cwd: PathBuf, title: Option<String>) -> Result<ThreadInfo> {
-        self.create_thread_inner(provider, cwd, title, None, (None, None)).await
+        self.create_thread_inner(provider, cwd, title, None, (None, None, None))
+            .await
     }
 
     async fn create_thread_inner(
@@ -353,7 +376,7 @@ impl Core {
         cwd: PathBuf,
         title: Option<String>,
         command: Option<(String, ThreadId)>,
-        options: (Option<String>, Option<String>),
+        options: (Option<String>, Option<String>, Option<String>),
     ) -> Result<ThreadInfo> {
         let _setup = self.setup.read().await;
         if self.stopping.load(std::sync::atomic::Ordering::Acquire) {
@@ -366,6 +389,7 @@ impl Core {
                     .into(),
             );
         }
+        validate_permission_mode(provider, options.2.as_deref())?;
         let adapter = self.providers.get(provider).ok_or_else(|| ProviderError::Unavailable {
             detail: format!("unknown provider: {provider}"),
         })?;
@@ -373,6 +397,7 @@ impl Core {
         ctx.title = title.clone();
         ctx.model = options.0.clone();
         ctx.effort = options.1.clone();
+        ctx.permission_mode = options.2.clone();
         let mut stop = self.stop_signal.subscribe();
         let session = tokio::select! {
             result = adapter.start_session(ctx) => result?,
@@ -383,6 +408,7 @@ impl Core {
             workspace_id: None,
             model: options.0.clone(),
             effort: options.1.clone(),
+            permission_mode: options.2.clone(),
             thread_id: command.as_ref().map_or_else(ThreadId::new, |(_, id)| *id),
             provider: provider.to_owned(),
             cwd: cwd.to_string_lossy().into_owned(),
@@ -401,7 +427,14 @@ impl Core {
                 .await?;
             let result: regia_protocol::methods::ThreadCreateResult = serde_json::from_value(saved)?;
             if let Err(error) = self
-                .install_configured_session(info.thread_id, provider.to_owned(), session, options.0, options.1)
+                .install_configured_session(
+                    info.thread_id,
+                    provider.to_owned(),
+                    session,
+                    options.0,
+                    options.1,
+                    options.2,
+                )
                 .await
             {
                 tracing::warn!(%error, "created thread session installation failed");
@@ -415,14 +448,21 @@ impl Core {
             .execute(move |conn| Ok(regia_storage::ReadStore::new(conn).thread(thread_id)?))
             .await?
             .ok_or(regia_storage::StorageError::ThreadNotFound(thread_id))?;
-        self.install_configured_session(info.thread_id, provider.to_owned(), session, options.0, options.1)
-            .await?;
+        self.install_configured_session(
+            info.thread_id,
+            provider.to_owned(),
+            session,
+            options.0,
+            options.1,
+            options.2,
+        )
+        .await?;
         Ok(info)
     }
 
     #[cfg(test)]
     async fn install_session(&self, thread_id: ThreadId, provider: String, session: Session) -> Result<()> {
-        self.install_configured_session(thread_id, provider, session, None, None)
+        self.install_configured_session(thread_id, provider, session, None, None, None)
             .await
     }
 
@@ -433,6 +473,7 @@ impl Core {
         mut session: Session,
         model: Option<String>,
         effort: Option<String>,
+        permission_mode: Option<String>,
     ) -> Result<()> {
         let managed_provider = provider.clone();
         if let Some(id) = session.native_session_id() {
@@ -702,6 +743,7 @@ impl Core {
                 provider: managed_provider,
                 model,
                 effort,
+                permission_mode,
                 session,
                 task,
                 shutting_down,
@@ -720,7 +762,7 @@ impl Core {
     async fn ensure_session(
         &self,
         thread_id: ThreadId,
-        options: Option<(Option<String>, Option<String>)>,
+        options: Option<(Option<String>, Option<String>, Option<String>)>,
     ) -> Result<()> {
         let thread_lock = self.thread_setup.lock().await.entry(thread_id).or_default().clone();
         let _thread_setup = thread_lock.lock().await;
@@ -738,8 +780,12 @@ impl Core {
                 if selected.1.is_none() {
                     selected.1 = managed.effort.clone();
                 }
-                managed.provider == regia_providers::claude::PROVIDER_ID
-                    && (managed.model != selected.0 || managed.effort != selected.1)
+                if selected.2.is_none() {
+                    selected.2 = managed.permission_mode.clone();
+                }
+                (managed.provider == regia_providers::claude::PROVIDER_ID
+                    && (managed.model != selected.0 || managed.effort != selected.1))
+                    || managed.permission_mode != selected.2
             } else {
                 false
             }
@@ -791,6 +837,9 @@ impl Core {
         if selected.1.is_none() {
             selected.1 = info.effort.clone();
         }
+        if selected.2.is_none() {
+            selected.2 = info.permission_mode.clone();
+        }
         let adapter = self
             .providers
             .get(&info.provider)
@@ -802,6 +851,7 @@ impl Core {
         context.resume = native;
         context.model = selected.0.clone();
         context.effort = selected.1.clone();
+        context.permission_mode = selected.2.clone();
         let mut stop = self.stop_signal.subscribe();
         let session = tokio::select! {
             result = async {
@@ -821,7 +871,7 @@ impl Core {
             } => result?,
             _ = stop.wait_for(|stopping| *stopping) => return Err(regia_protocol::ProtocolError::new(regia_protocol::ErrorKind::ShuttingDown).into()),
         };
-        self.install_configured_session(thread_id, info.provider, session, selected.0, selected.1)
+        self.install_configured_session(thread_id, info.provider, session, selected.0, selected.1, selected.2)
             .await
     }
 
@@ -836,7 +886,7 @@ impl Core {
     }
 
     async fn send_inner(&self, thread_id: ThreadId, mut input: TurnInput, command_id: Option<&str>) -> Result<TurnId> {
-        if input.model.is_none() || input.effort.is_none() {
+        if input.model.is_none() || input.effort.is_none() || input.permission_mode.is_none() {
             let info = self
                 .readers
                 .execute(move |conn| Ok(regia_storage::ReadStore::new(conn).thread(thread_id)?))
@@ -848,11 +898,22 @@ impl Core {
             if input.effort.is_none() {
                 input.effort = info.effort;
             }
+            if input.permission_mode.is_none() {
+                input.permission_mode = info.permission_mode;
+            }
         }
         let selected_model = input.model.clone();
         let selected_effort = input.effort.clone();
-        self.ensure_session(thread_id, Some((selected_model.clone(), selected_effort.clone())))
-            .await?;
+        let selected_permission_mode = input.permission_mode.clone();
+        self.ensure_session(
+            thread_id,
+            Some((
+                selected_model.clone(),
+                selected_effort.clone(),
+                selected_permission_mode.clone(),
+            )),
+        )
+        .await?;
         let setup = self.setup.read().await;
         if self.stopping.load(std::sync::atomic::Ordering::Acquire) {
             return Err(regia_protocol::ProtocolError::new(regia_protocol::ErrorKind::ShuttingDown).into());
@@ -963,6 +1024,7 @@ impl Core {
                     ],
                 )?;
                 store.set_thread_agent_options(thread_id, selected_model.as_deref(), selected_effort.as_deref())?;
+                store.set_thread_permission_mode(thread_id, selected_permission_mode.as_deref())?;
                 if let Some((id, value)) = known {
                     known_commands.lock().unwrap().insert(id, ("thread.send", value));
                 }
@@ -1217,6 +1279,27 @@ impl Core {
         for adapter in self.providers.values() {
             let probe = adapter.probe().await;
             providers.push(regia_protocol::methods::ProviderInfo {
+                permission_modes: match adapter.id() {
+                    "claude-code" => [
+                        "default",
+                        "manual",
+                        "acceptEdits",
+                        "auto",
+                        "dontAsk",
+                        "plan",
+                        "bypassPermissions",
+                    ]
+                    .as_slice(),
+                    "codex" => ["default", "read-only", "ask", "auto-edit", "full-access"].as_slice(),
+                    _ => &[],
+                }
+                .iter()
+                .map(|id| regia_protocol::methods::ProviderPermissionMode {
+                    id: (*id).into(),
+                    is_default: *id == "default",
+                    dangerous: matches!(*id, "bypassPermissions" | "full-access"),
+                })
+                .collect(),
                 models: if probe.is_ok() {
                     adapter.models().await
                 } else {
@@ -1359,7 +1442,7 @@ impl Core {
                 params.cwd.into(),
                 params.title,
                 Some((id.clone(), thread_id)),
-                (params.model, params.effort),
+                (params.model, params.effort, params.permission_mode),
             )
             .await
         {
@@ -1383,6 +1466,20 @@ impl Core {
             return Ok(result);
         }
         let thread_id = params.thread_id;
+        if params.permission_mode.is_some() {
+            let info = self
+                .readers
+                .execute(move |conn| Ok(regia_storage::ReadStore::new(conn).thread(thread_id)?))
+                .await?;
+            let validation = match info {
+                Some(info) => validate_permission_mode(&info.provider, params.permission_mode.as_deref()),
+                None => Err(regia_storage::StorageError::ThreadNotFound(thread_id).into()),
+            };
+            if let Err(error) = validation {
+                self.save_known_error(&id, "thread.send", &error).await?;
+                return Err(error);
+            }
+        }
         let thread_lock = self.turn_lock(thread_id).await;
         let _thread_guard = thread_lock.lock().await;
         let running = self.store.execute(move |store| store.running_turn(thread_id)).await?;
@@ -1402,6 +1499,12 @@ impl Core {
                             .await?;
                     }
                     return Err(error.into());
+                }
+                let next_mode = params.permission_mode.clone();
+                if next_mode.is_some() {
+                    self.store
+                        .execute(move |store| store.set_thread_permission_mode(thread_id, next_mode.as_deref()))
+                        .await?;
                 }
                 self.store
                     .append(vec![NewEvent::new(
@@ -1439,6 +1542,7 @@ impl Core {
                     text: params.text,
                     model: params.model,
                     effort: params.effort,
+                    permission_mode: params.permission_mode,
                 },
                 Some(&id),
             )
@@ -1850,6 +1954,7 @@ mod tests {
         let params = ThreadSendParams {
             model: None,
             effort: None,
+            permission_mode: None,
             command_id: CommandId::new(),
             thread_id: thread.thread_id,
             text: "hello".into(),
@@ -1913,6 +2018,7 @@ mod tests {
         let params = ThreadSendParams {
             model: None,
             effort: None,
+            permission_mode: None,
             command_id: CommandId::new(),
             thread_id: thread.thread_id,
             text: "retry".into(),
@@ -2008,6 +2114,7 @@ mod tests {
         let params = ThreadSendParams {
             model: None,
             effort: None,
+            permission_mode: None,
             command_id: CommandId::new(),
             thread_id: thread.thread_id,
             text: "flood".into(),
@@ -2030,6 +2137,7 @@ mod tests {
         let retry = ThreadSendParams {
             model: None,
             effort: None,
+            permission_mode: None,
             command_id: CommandId::new(),
             thread_id: thread.thread_id,
             text: "after overflow".into(),

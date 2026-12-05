@@ -40,8 +40,8 @@
 use crate::codex::mapping::{Approval, MappedFrame, PROVIDER, map_frame};
 use crate::codex::native::{CodexIncoming, Connection, QueuedFrame, RpcError};
 use crate::codex::types::{
-    AskForApproval, ClientInfo, InitializeCapabilities, InitializeParams, SandboxMode, ThreadInfo, ThreadResumeParams,
-    ThreadStartParams, TurnInterruptParams, TurnStartParams, TurnSteerParams, UserInput, Version,
+    AskForApproval, ClientInfo, InitializeCapabilities, InitializeParams, SandboxMode, SandboxPolicy, ThreadInfo,
+    ThreadResumeParams, ThreadStartParams, TurnInterruptParams, TurnStartParams, TurnSteerParams, UserInput, Version,
 };
 use crate::session::SessionDriver;
 use crate::stream::{EventChannel, StreamControl};
@@ -59,6 +59,22 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
+
+fn permission_session_policy(mode: Option<&str>) -> Result<Option<(AskForApproval, SandboxMode)>, ProviderError> {
+    Ok(match mode {
+        None | Some("default") => None,
+        Some("read-only") => Some((AskForApproval::Never, SandboxMode::ReadOnly)),
+        Some("ask") => Some((AskForApproval::OnRequest, SandboxMode::WorkspaceWrite)),
+        Some("auto-edit") => Some((AskForApproval::Never, SandboxMode::WorkspaceWrite)),
+        Some("full-access") => Some((AskForApproval::Never, SandboxMode::DangerFullAccess)),
+        Some(_) => {
+            return Err(ProviderError::UnsupportedWithReason {
+                capability: Capability::PermissionRequests,
+                reason: "unknown_permission_mode".into(),
+            });
+        }
+    })
+}
 
 /// 默认客户端名（`initialize.clientInfo.name`）。
 const CLIENT_NAME: &str = "regia";
@@ -317,7 +333,9 @@ impl ProviderAdapter for CodexAdapter {
         let fallback = || {
             vec![regia_protocol::methods::ProviderModel {
                 id: "gpt-6.2-sol".into(),
+                display_name: None,
                 is_default: false,
+                hidden: false,
                 efforts: ["low", "medium", "high", "xhigh"]
                     .into_iter()
                     .map(str::to_owned)
@@ -337,7 +355,7 @@ impl ProviderAdapter for CodexAdapter {
             let mut cursor: Option<String> = None;
             let mut models = Vec::new();
             for _ in 0..10 {
-                let params = json!({"limit": 100, "cursor": cursor});
+                let params = json!({"limit": 100, "cursor": cursor, "includeHidden": true});
                 let (response, next) = request_routed(
                     connection.clone(),
                     incoming,
@@ -354,7 +372,9 @@ impl ProviderAdapter for CodexAdapter {
                         if let Some(id) = entry.get("model").and_then(Value::as_str) {
                             models.push(regia_protocol::methods::ProviderModel {
                                 id: id.into(),
+                                display_name: entry.get("displayName").and_then(Value::as_str).map(str::to_owned),
                                 is_default: entry.get("isDefault").and_then(Value::as_bool).unwrap_or(false),
+                                hidden: entry.get("hidden").and_then(Value::as_bool).unwrap_or(false),
                                 efforts: entry
                                     .get("supportedReasoningEfforts")
                                     .and_then(Value::as_array)
@@ -394,6 +414,7 @@ impl ProviderAdapter for CodexAdapter {
                 detail: format!("cwd is not a directory: {}", ctx.cwd.display()),
             });
         }
+        let permission = permission_session_policy(ctx.permission_mode.as_deref())?;
         let (connection, incoming) = self.connect(&ctx)?;
         let mut skipped = Vec::new();
         let (init, incoming) = match self.handshake(&connection, incoming, &mut skipped).await {
@@ -406,8 +427,10 @@ impl ProviderAdapter for CodexAdapter {
         let version = self.note_version(&init);
         let params = ThreadStartParams {
             cwd: ctx.cwd.to_string_lossy().into_owned(),
-            approval_policy: self.config.approval_policy,
-            sandbox: self.config.sandbox,
+            ephemeral: None,
+            approval_policy: permission.map(|p| p.0).or(self.config.approval_policy),
+            approvals_reviewer: permission.map(|_| "user".into()),
+            sandbox: permission.map(|p| p.1).or(self.config.sandbox),
             model: ctx.model.clone().or_else(|| self.config.model.clone()),
             base_instructions: None,
             developer_instructions: None,
@@ -480,9 +503,10 @@ impl ProviderAdapter for CodexAdapter {
             });
         };
         let mut lease = Lease { id, token };
+        let permission = permission_session_policy(ctx.permission_mode.as_deref())?;
         let (connection, incoming) = self.connect(&ctx)?;
         let mut skipped = Vec::new();
-        let (init, incoming) = match self.handshake(&connection, incoming, &mut skipped).await {
+        let (init, mut incoming) = match self.handshake(&connection, incoming, &mut skipped).await {
             Ok(init) => init,
             Err(err) => {
                 connection.shutdown().await;
@@ -490,12 +514,77 @@ impl ProviderAdapter for CodexAdapter {
             }
         };
         let version = self.note_version(&init);
+        let mut permission = permission;
+        let mut reviewer = permission.map(|_| "user".to_owned());
+        if ctx.permission_mode.as_deref() == Some("default") {
+            let defaults = ThreadStartParams {
+                cwd: ctx.cwd.to_string_lossy().into_owned(),
+                ephemeral: Some(true),
+                approval_policy: None,
+                approvals_reviewer: None,
+                sandbox: None,
+                model: None,
+                base_instructions: None,
+                developer_instructions: None,
+            };
+            let (response, next) = match request_routed(
+                connection.clone(),
+                incoming,
+                &mut skipped,
+                "thread/start",
+                &defaults,
+                self.config.request_timeout,
+                None,
+            )
+            .await
+            {
+                Ok(pair) => pair,
+                Err(error) => {
+                    connection.shutdown().await;
+                    return Err(error);
+                }
+            };
+            incoming = next;
+            let approval = serde_json::from_value::<AskForApproval>(
+                response.result.get("approvalPolicy").cloned().unwrap_or(Value::Null),
+            );
+            let sandbox = match response.result.pointer("/sandbox/type").and_then(Value::as_str) {
+                Some("readOnly") => Some(SandboxMode::ReadOnly),
+                Some("workspaceWrite") => Some(SandboxMode::WorkspaceWrite),
+                Some("dangerFullAccess") => Some(SandboxMode::DangerFullAccess),
+                _ => None,
+            };
+            match (approval, sandbox) {
+                (Ok(approval), Some(sandbox)) => permission = Some((approval, sandbox)),
+                _ => {
+                    connection.shutdown().await;
+                    return Err(ProviderError::UnsupportedWithReason {
+                        capability: Capability::PermissionRequests,
+                        reason: "unsupported_default_permission_policy".into(),
+                    });
+                }
+            }
+            reviewer = response
+                .result
+                .get("approvalsReviewer")
+                .and_then(Value::as_str)
+                .filter(|value| matches!(*value, "user" | "auto_review" | "guardian_subagent"))
+                .map(str::to_owned);
+            if reviewer.is_none() {
+                connection.shutdown().await;
+                return Err(ProviderError::UnsupportedWithReason {
+                    capability: Capability::PermissionRequests,
+                    reason: "unsupported_default_approval_reviewer".into(),
+                });
+            }
+        }
         let params = ThreadResumeParams {
             thread_id: lease.id.0.clone(),
             exclude_turns: false,
             cwd: Some(ctx.cwd.to_string_lossy().into_owned()),
-            approval_policy: self.config.approval_policy,
-            sandbox: self.config.sandbox,
+            approval_policy: permission.map(|p| p.0).or(self.config.approval_policy),
+            approvals_reviewer: reviewer,
+            sandbox: permission.map(|p| p.1).or(self.config.sandbox),
             model: ctx.model.clone().or_else(|| self.config.model.clone()),
         };
         let (response, incoming) = match request_routed(
@@ -1341,6 +1430,39 @@ impl Pump {
             }));
             return;
         };
+        let (approval_policy, sandbox_policy) = match input.permission_mode.as_deref() {
+            None | Some("default") => (None, None),
+            Some("read-only") => (
+                Some(AskForApproval::Never),
+                Some(SandboxPolicy::ReadOnly { network_access: false }),
+            ),
+            Some("ask") => (
+                Some(AskForApproval::OnRequest),
+                Some(SandboxPolicy::WorkspaceWrite {
+                    writable_roots: vec![],
+                    network_access: false,
+                    exclude_tmpdir_env_var: false,
+                    exclude_slash_tmp: false,
+                }),
+            ),
+            Some("auto-edit") => (
+                Some(AskForApproval::Never),
+                Some(SandboxPolicy::WorkspaceWrite {
+                    writable_roots: vec![],
+                    network_access: false,
+                    exclude_tmpdir_env_var: false,
+                    exclude_slash_tmp: false,
+                }),
+            ),
+            Some("full-access") => (Some(AskForApproval::Never), Some(SandboxPolicy::DangerFullAccess)),
+            Some(_) => {
+                let _ = reply.send(Err(ProviderError::UnsupportedWithReason {
+                    capability: Capability::PermissionRequests,
+                    reason: "unknown_permission_mode".into(),
+                }));
+                return;
+            }
+        };
         // 先占住槽位：调用方 drop future 也不会泄漏，且此后到达的帧有归属。
         self.turn = Some(TurnState {
             local,
@@ -1353,6 +1475,13 @@ impl Pump {
         let params = TurnStartParams {
             thread_id: thread.0,
             input: vec![UserInput::Text { text: input.text }],
+            approval_policy,
+            approvals_reviewer: input
+                .permission_mode
+                .as_ref()
+                .filter(|mode| *mode != "default")
+                .map(|_| "user".into()),
+            sandbox_policy,
             model: input.model,
             effort: input.effort,
             cwd: None,

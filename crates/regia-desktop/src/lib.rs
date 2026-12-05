@@ -1,5 +1,6 @@
 //! regia-desktop：GPUI 桌面客户端。
 
+pub mod assets;
 pub mod backend;
 pub mod cli;
 pub mod i18n;

@@ -21,7 +21,7 @@ pub struct ProtocolVersion {
 }
 
 impl ProtocolVersion {
-    pub const CURRENT: ProtocolVersion = ProtocolVersion { major: 0, minor: 4 };
+    pub const CURRENT: ProtocolVersion = ProtocolVersion { major: 0, minor: 5 };
 
     pub fn is_compatible_with(self, other: ProtocolVersion) -> bool {
         self.major == other.major

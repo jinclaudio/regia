@@ -87,6 +87,7 @@ pub struct ClaudeAdapter {
     /// 回合 `result` 已到、interrupt 回执仍未到的上限（默认 [`INTERRUPT_RECEIPT_TIMEOUT`]）。
     receipt_timeout: Duration,
     processes: Arc<crate::process::ProcessRegistry>,
+    model_cache: Arc<tokio::sync::OnceCell<Vec<regia_protocol::methods::ProviderModel>>>,
 }
 
 impl Default for ClaudeAdapter {
@@ -105,6 +106,7 @@ impl ClaudeAdapter {
             probe_timeout: Duration::from_secs(20),
             receipt_timeout: INTERRUPT_RECEIPT_TIMEOUT,
             processes: Arc::default(),
+            model_cache: Arc::default(),
         }
     }
 
@@ -138,6 +140,50 @@ impl ClaudeAdapter {
         self
     }
 
+    async fn discover_models(&self) -> Option<Vec<regia_protocol::methods::ProviderModel>> {
+        let discover = async {
+            let mut command = Command::new(&self.program);
+            command
+                .args(&self.extra_args)
+                .args([
+                    "-p",
+                    "--input-format",
+                    "stream-json",
+                    "--output-format",
+                    "stream-json",
+                    "--verbose",
+                    "--no-session-persistence",
+                    "--disable-slash-commands",
+                    "--settings",
+                    r#"{"disableAllHooks":true}"#,
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true);
+            let mut child = command.spawn().ok()?;
+            let mut input = child.stdin.take()?;
+            input.write_all(b"{\"type\":\"control_request\",\"request_id\":\"regia-models\",\"request\":{\"subtype\":\"initialize\"}}\n").await.ok()?;
+            drop(input);
+            let output = child.wait_with_output().await.ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            for line in output.stdout.split(|byte| *byte == b'\n') {
+                let Ok(frame) = serde_json::from_slice::<Value>(line) else {
+                    continue;
+                };
+                if frame.pointer("/response/request_id").and_then(Value::as_str) != Some("regia-models") {
+                    continue;
+                }
+                let models = parse_claude_models(frame.pointer("/response/response/models")?);
+                return (!models.is_empty()).then_some(models);
+            }
+            None
+        };
+        tokio::time::timeout(self.probe_timeout, discover).await.ok().flatten()
+    }
+
     fn session_capabilities(&self) -> Capabilities {
         let capabilities = Translator::capabilities();
         if self.permission_channel {
@@ -169,8 +215,12 @@ impl ClaudeAdapter {
             .arg("--include-partial-messages");
         if self.permission_channel {
             // 唯一选定的权限通路：SDK 控制协议的 can_use_tool。
-            // 不传 --permission-mode，用户自己的权限配置继续生效。
             command.arg("--permission-prompt-tool").arg("stdio");
+        }
+        if let Some(mode) = &ctx.permission_mode
+            && mode != "default"
+        {
+            command.arg("--permission-mode").arg(mode);
         }
         if let Some(model) = &ctx.model {
             command.arg("--model").arg(model);
@@ -298,18 +348,10 @@ impl ProviderAdapter for ClaudeAdapter {
     }
 
     async fn models(&self) -> Vec<regia_protocol::methods::ProviderModel> {
-        ["sonnet", "opus", "fable"]
-            .into_iter()
-            .map(|id| regia_protocol::methods::ProviderModel {
-                id: id.into(),
-                is_default: false,
-                efforts: ["low", "medium", "high", "xhigh", "max"]
-                    .into_iter()
-                    .map(str::to_owned)
-                    .collect(),
-                default_effort: None,
-            })
-            .collect()
+        self.model_cache
+            .get_or_init(|| async { self.discover_models().await.unwrap_or_else(fallback_models) })
+            .await
+            .clone()
     }
 
     async fn start_session(&self, ctx: SessionContext) -> Result<Session, ProviderError> {
@@ -345,6 +387,94 @@ impl ProviderAdapter for ClaudeAdapter {
         let version = stdout.lines().next().unwrap_or_default().trim().to_owned();
         Ok(Some(version))
     }
+}
+
+fn fallback_models() -> Vec<regia_protocol::methods::ProviderModel> {
+    [
+        ("claude-opus-5-5", "Opus 5.5"),
+        ("claude-fable-5-2", "Fable 5.2"),
+        ("claude-sonnet-5-5", "Sonnet 5.5"),
+        ("claude-haiku-5-5", "Haiku 5.5"),
+    ]
+    .into_iter()
+    .map(|(id, name)| regia_protocol::methods::ProviderModel {
+        id: id.into(),
+        display_name: Some(name.into()),
+        is_default: false,
+        hidden: false,
+        efforts: ["low", "medium", "high", "xhigh", "max"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        default_effort: None,
+    })
+    .collect()
+}
+
+fn parse_claude_models(value: &Value) -> Vec<regia_protocol::methods::ProviderModel> {
+    let mut models = Vec::new();
+    for entry in value.as_array().into_iter().flatten() {
+        let Some(alias) = entry.get("value").and_then(Value::as_str) else {
+            continue;
+        };
+        if alias == "default" {
+            continue;
+        }
+        let Some(resolved) = entry
+            .get("resolvedModel")
+            .and_then(Value::as_str)
+            .or_else(|| alias.starts_with("claude-").then_some(alias))
+        else {
+            continue;
+        };
+        let suffix = if alias.contains("[1m]") && !resolved.contains("[1m]") {
+            "[1m]"
+        } else {
+            ""
+        };
+        let id = format!("{resolved}{suffix}");
+        if models
+            .iter()
+            .any(|model: &regia_protocol::methods::ProviderModel| model.id == id)
+        {
+            continue;
+        }
+        let name = entry.get("displayName").and_then(Value::as_str).unwrap_or(alias);
+        let parts: Vec<_> = resolved.trim_end_matches("[1m]").split('-').collect();
+        let version = parts
+            .windows(2)
+            .find(|pair| {
+                pair.iter()
+                    .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+            })
+            .map(|pair| format!("{}.{}", pair[0], pair[1]));
+        let mut display = name.to_owned();
+        if let Some(version) = version
+            && !display.contains(&version)
+        {
+            display.push(' ');
+            display.push_str(&version);
+        }
+        if alias.contains("[1m]") && !display.contains("[1m]") {
+            display.push_str(" [1m]");
+        }
+        models.push(regia_protocol::methods::ProviderModel {
+            id,
+            display_name: Some(display),
+            is_default: false,
+            hidden: false,
+            efforts: entry
+                .get("supportedEffortLevels")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect(),
+            default_effort: None,
+        });
+    }
+    models
 }
 
 /// 方法与读任务共享的状态。只在锁内做内存操作，从不跨 `await`。
@@ -904,5 +1034,82 @@ impl Drop for ClaudeSession {
     fn drop(&mut self) {
         // 只请求关闭：读任务先补发终止事件，泵任务排空后释放发送端，消费者随后读到 EOF。
         self.control.request_close();
+    }
+}
+
+#[cfg(test)]
+mod permission_mode_tests {
+    use super::*;
+
+    #[test]
+    fn parse_models_resolves_aliases_and_preserves_long_context() {
+        let data = serde_json::json!([
+            {"value":"default", "resolvedModel":"claude-opus-5-5"},
+            {"value":"opus", "resolvedModel":"claude-opus-5-5", "displayName":"Opus", "supportedEffortLevels":["high"]},
+            {"value":"opus[1m]", "resolvedModel":"claude-opus-5-5", "displayName":"Opus [1m]"},
+            {"value":"unknown-alias", "displayName":"Unknown"}
+        ]);
+        let models = parse_claude_models(&data);
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].id, "claude-opus-5-5");
+        assert_eq!(models[0].display_name.as_deref(), Some("Opus 5.5"));
+        assert_eq!(models[0].efforts, ["high"]);
+        assert_eq!(models[1].id, "claude-opus-5-5[1m]");
+        assert!(models[1].display_name.as_deref().unwrap().contains("[1m]"));
+        assert!(models.iter().all(|model| !model.is_default));
+    }
+
+    #[tokio::test]
+    async fn discovery_is_cached_and_failure_uses_concrete_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let count = dir.path().join("calls");
+        let script = format!(
+            r#"import json, pathlib, sys
+p = pathlib.Path({:?})
+p.write_text(p.read_text() + 'x' if p.exists() else 'x')
+req = json.loads(sys.stdin.readline())
+print(json.dumps({{'type':'control_response','response':{{'request_id':req['request_id'],'response':{{'models':[{{'value':'opus','resolvedModel':'claude-opus-5-5','displayName':'Opus'}}]}}}}}}))"#,
+            count.to_str().unwrap()
+        );
+        let adapter = ClaudeAdapter::with_program("python3").with_args(["-c", &script]);
+        let cloned = adapter.clone();
+        let (first, second) = tokio::join!(adapter.models(), cloned.models());
+        assert_eq!(first, second);
+        assert_eq!(first[0].id, "claude-opus-5-5");
+        assert_eq!(std::fs::read_to_string(count).unwrap(), "x");
+        let missing = ClaudeAdapter::with_program(dir.path().join("not-present"));
+        assert_eq!(missing.models().await.len(), 4);
+        assert_eq!(missing.models().await[3].id, "claude-haiku-5-5");
+    }
+
+    #[test]
+    fn command_passes_concrete_model_id() {
+        let adapter = ClaudeAdapter::new();
+        let mut ctx = SessionContext::new(".");
+        ctx.model = Some("claude-opus-5-5".into());
+        let command = adapter.command(&ctx);
+        let args: Vec<_> = command.as_std().get_args().collect();
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "--model" && pair[1] == "claude-opus-5-5")
+        );
+    }
+
+    #[test]
+    fn command_passes_explicit_permission_mode() {
+        let adapter = ClaudeAdapter::new();
+        let mut ctx = SessionContext::new(".");
+        let command = adapter.command(&ctx);
+        assert!(!command.as_std().get_args().any(|arg| arg == "--permission-mode"));
+        ctx.permission_mode = Some("default".into());
+        let command = adapter.command(&ctx);
+        assert!(!command.as_std().get_args().any(|arg| arg == "--permission-mode"));
+        ctx.permission_mode = Some("plan".into());
+        let command = adapter.command(&ctx);
+        let args: Vec<_> = command.as_std().get_args().collect();
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "--permission-mode" && pair[1] == "plan")
+        );
     }
 }

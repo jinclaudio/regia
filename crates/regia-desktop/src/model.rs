@@ -1119,6 +1119,7 @@ mod tests {
             workspace_id: None,
             model: None,
             effort: None,
+            permission_mode: None,
             thread_id,
             provider: "claude_code".into(),
             cwd: "/tmp/project".into(),

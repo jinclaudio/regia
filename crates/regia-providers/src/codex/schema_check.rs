@@ -282,7 +282,9 @@ mod tests {
 
         let start = serde_json::to_value(ThreadStartParams {
             cwd: "/tmp".to_owned(),
+            ephemeral: None,
             approval_policy: Some(AskForApproval::OnRequest),
+            approvals_reviewer: None,
             sandbox: Some(SandboxMode::WorkspaceWrite),
             model: None,
             base_instructions: None,
@@ -301,7 +303,9 @@ mod tests {
         // 默认配置不发送审批策略与沙箱：沿用用户配置（见 design.md D6）。
         let defaults = serde_json::to_value(ThreadStartParams {
             cwd: "/tmp".to_owned(),
+            ephemeral: None,
             approval_policy: None,
+            approvals_reviewer: None,
             sandbox: None,
             model: None,
             base_instructions: None,
@@ -321,6 +325,7 @@ mod tests {
             exclude_turns: true,
             cwd: None,
             approval_policy: None,
+            approvals_reviewer: None,
             sandbox: None,
             model: None,
         })
@@ -332,6 +337,9 @@ mod tests {
         );
 
         let turn = serde_json::to_value(TurnStartParams {
+            approval_policy: None,
+            approvals_reviewer: None,
+            sandbox_policy: None,
             model: None,
             effort: None,
             thread_id: "t".to_owned(),
@@ -678,7 +686,9 @@ mod tests {
             "thread/start",
             serde_json::to_value(ThreadStartParams {
                 cwd: "/tmp".to_owned(),
+                ephemeral: None,
                 approval_policy: None,
+                approvals_reviewer: None,
                 sandbox: None,
                 model: None,
                 base_instructions: None,
@@ -693,6 +703,7 @@ mod tests {
                 exclude_turns: true,
                 cwd: Some("/tmp".to_owned()),
                 approval_policy: None,
+                approvals_reviewer: None,
                 sandbox: None,
                 model: None,
             })
@@ -701,6 +712,9 @@ mod tests {
         add(
             "turn/start",
             serde_json::to_value(TurnStartParams {
+                approval_policy: None,
+                approvals_reviewer: None,
+                sandbox_policy: None,
                 model: None,
                 effort: None,
                 thread_id: "t".to_owned(),

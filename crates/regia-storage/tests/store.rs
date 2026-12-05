@@ -22,6 +22,7 @@ fn thread_info(thread_id: ThreadId, provider: &str) -> ThreadInfo {
         workspace_id: None,
         model: None,
         effort: None,
+        permission_mode: None,
         thread_id,
         provider: provider.into(),
         cwd: "/tmp/project".into(),
@@ -70,13 +71,31 @@ fn read_all_bytes(path: &Path) -> Vec<u8> {
 fn fresh_database_initializes_current_schema() {
     let mut store = Store::open_in_memory().expect("open");
     assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 3);
+    assert_eq!(SCHEMA_VERSION, 4);
 
     // 每张表都可读写，说明 DDL 完整执行。
     let thread_id = new_thread(&mut store, "fake");
     assert_eq!(store.thread(thread_id).unwrap().unwrap().provider, "fake");
     assert_eq!(store.last_host_seq().unwrap(), 0);
     assert_eq!(store.threads().unwrap().len(), 1);
+}
+
+#[test]
+fn permission_mode_roundtrips_and_updates() {
+    let mut store = Store::open_in_memory().unwrap();
+    let id = ThreadId::new();
+    let mut info = thread_info(id, "codex");
+    info.permission_mode = Some("read-only".into());
+    store.create_thread(&info).unwrap();
+    assert_eq!(
+        store.thread(id).unwrap().unwrap().permission_mode.as_deref(),
+        Some("read-only")
+    );
+    store.set_thread_permission_mode(id, Some("ask")).unwrap();
+    assert_eq!(
+        store.thread(id).unwrap().unwrap().permission_mode.as_deref(),
+        Some("ask")
+    );
 }
 
 /// 重复启动幂等：多次打开同一文件不重复迁移，也不丢数据。

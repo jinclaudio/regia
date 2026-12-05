@@ -57,6 +57,7 @@ fn thread_info(thread_id: ThreadId, title: &str) -> ThreadInfo {
         workspace_id: None,
         model: None,
         effort: None,
+        permission_mode: None,
         thread_id,
         provider: "claude_code".into(),
         cwd: "/tmp/project".into(),
@@ -503,6 +504,7 @@ fn handshake_and_provider_list_reach_the_status_bar(cx: &mut TestAppContext) {
                 capabilities: vec![],
             })));
             assert!(view.push_event(UiEvent::Providers(vec![ProviderInfo {
+                permission_modes: Vec::new(),
                 models: Vec::new(),
                 id: "claude_code".into(),
                 available: true,
@@ -1024,6 +1026,79 @@ fn workspace_controls_appear_only_when_negotiated(cx: &mut TestAppContext) {
         assert!(window.try_find("workspace-create").is_some());
         assert!(window.try_find("workspace-cancel").is_some());
         window.click("workspace-cancel", cx);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn model_picker_search_and_keyboard_selection(cx: &mut TestAppContext) {
+    use regia_protocol::methods::ProviderModel;
+    let (handle, view) = open(cx);
+    let model = |id: &str, hidden| ProviderModel {
+        id: id.into(),
+        display_name: Some(if id == "claude-opus-5-5" {
+            "Opus 5.5".into()
+        } else {
+            format!("Model {id}")
+        }),
+        is_default: id == "sonnet",
+        hidden,
+        efforts: vec![],
+        default_effort: None,
+    };
+    cx.update(|cx| {
+        view.update(cx, |view, _| {
+            assert!(view.push_event(UiEvent::Handshake(HelloResult {
+                protocol: ProtocolVersion::CURRENT,
+                daemon_version: "test".into(),
+                host_id: HostId::new(),
+                capabilities: vec!["agent_selection".into()],
+            })));
+            assert!(view.push_event(UiEvent::Providers(vec![ProviderInfo {
+                id: "claude_code".into(),
+                available: true,
+                version: None,
+                capabilities: vec![],
+                models: vec![
+                    model("sonnet", false),
+                    model("claude-opus-5-5", false),
+                    model("old", true)
+                ],
+                permission_modes: vec![],
+                unavailable_reason: None,
+            }])));
+        })
+    });
+    pump(cx);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("agent-model", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("claude_code:sonnet").is_some());
+        assert!(window.try_find("claude_code:old").is_none());
+        window.input("Opus 5.5", cx);
+    })
+    .unwrap();
+    pump(cx);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("claude_code:sonnet").is_none());
+        assert!(window.try_find("claude_code:claude-opus-5-5").is_some());
+        window.press("enter", cx);
+    })
+    .unwrap();
+    pump(cx);
+    cx.update(|cx| assert_eq!(view.read(cx).state().draft_model.as_deref(), Some("claude-opus-5-5")));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("agent-model", cx);
+        window.render_frame(cx);
+        window.click("picker-legacy", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("claude_code:old").is_some());
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("model-picker-panel").is_none());
     })
     .unwrap();
 }

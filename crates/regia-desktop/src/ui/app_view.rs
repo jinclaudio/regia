@@ -9,12 +9,15 @@ use std::time::Instant;
 
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, TitleBar, WindowExt as _,
-    button::{Button, ButtonVariants as _},
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, TitleBar, WindowExt as _,
+    button::{Button, ButtonVariant, ButtonVariants as _},
+    collapsible::Collapsible,
     dialog::DialogFooter,
     h_flex,
-    input::{Input, InputState},
+    input::{Input, InputEvent, InputState},
     menu::{DropdownMenu as _, PopupMenuItem},
+    popover::Popover,
+    scroll::ScrollableElement as _,
     v_flex,
 };
 use gpui_kit::prelude::*;
@@ -35,6 +38,47 @@ use crate::state::{AppState, UiCommand, UiEvent};
 
 /// 错误横幅里标题与详情的分隔符：标点，不是文案。
 const ERROR_SEPARATOR: &str = ": ";
+
+fn provider_mark(provider: &str) -> AnyElement {
+    match provider {
+        "claude-code" | "claude_code" => Icon::default()
+            .path("icons/providers/claude.svg")
+            .size_4()
+            .into_any_element(),
+        "codex" | "openai" => Icon::default()
+            .path("icons/providers/openai.svg")
+            .size_4()
+            .into_any_element(),
+        _ => div()
+            .text_sm()
+            .child(provider.chars().next().unwrap_or('?').to_uppercase().to_string())
+            .into_any_element(),
+    }
+}
+
+fn provider_name(provider: &str) -> String {
+    match provider {
+        "claude-code" | "claude_code" => "Claude".into(),
+        "codex" => "Codex".into(),
+        _ => provider.to_owned(),
+    }
+}
+
+fn permission_text_keys(id: &str) -> (&'static str, &'static str) {
+    match id {
+        "default" => ("permission-default", "permission-default-desc"),
+        "manual" => ("permission-manual", "permission-manual-desc"),
+        "acceptEdits" => ("permission-accept", "permission-accept-desc"),
+        "auto" => ("permission-auto", "permission-auto-desc"),
+        "dontAsk" => ("permission-dontask", "permission-dontask-desc"),
+        "plan" => ("permission-plan", "permission-plan-desc"),
+        "read-only" => ("permission-readonly", "permission-readonly-desc"),
+        "ask" => ("permission-ask", "permission-ask-desc"),
+        "auto-edit" => ("permission-autoedit", "permission-autoedit-desc"),
+        "bypassPermissions" | "full-access" => ("permission-full", "permission-full-desc"),
+        _ => ("permission-unknown", "permission-unknown-desc"),
+    }
+}
 
 /// 侧栏宽度。
 const SIDEBAR_WIDTH: f32 = 260.0;
@@ -78,6 +122,11 @@ pub struct AppView {
     state: AppState,
     chat: Entity<ChatRows>,
     composer: Entity<Composer>,
+    model_search: Entity<InputState>,
+    model_picker_open: bool,
+    model_picker_provider: String,
+    model_picker_cursor: usize,
+    model_picker_legacy_open: bool,
     pending_send: HashMap<ThreadId, PendingSend>,
     focus_handle: FocusHandle,
     key: ShellKey,
@@ -148,9 +197,25 @@ impl AppView {
 
         let chat = cx.new(ChatRows::new);
         let composer = cx.new(|cx| Composer::new(window, cx));
+        let model_search = cx.new(|cx| InputState::new(window, cx).placeholder(state.text("model-picker-search")));
         i18n_plug::update_placeholder(&composer, &state, window, cx);
 
         let mut subscriptions = Vec::new();
+        subscriptions.push(
+            cx.subscribe_in(&model_search, window, |this, input, event, window, cx| match event {
+                InputEvent::Change => {
+                    this.model_picker_cursor = 0;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    let entries = this.model_picker_selectable_entries(input.read(cx).value().as_ref());
+                    if let Some((provider, model)) = entries.get(this.model_picker_cursor).cloned() {
+                        this.select_picker_model(provider, model, window, cx);
+                    }
+                }
+                _ => {}
+            }),
+        );
         let scroller = chat.read(cx).scroller().clone();
         subscriptions.push(cx.observe(&scroller, |this, scroller, cx| {
             let scroll = scroller.read(cx);
@@ -233,6 +298,11 @@ impl AppView {
             state,
             chat,
             composer,
+            model_search,
+            model_picker_open: false,
+            model_picker_provider: String::new(),
+            model_picker_cursor: 0,
+            model_picker_legacy_open: false,
             pending_send: HashMap::new(),
             focus_handle: cx.focus_handle(),
             key: ShellKey {
@@ -495,6 +565,7 @@ impl AppView {
             title: None,
             model: self.state.draft_model.clone(),
             effort: self.state.draft_effort.clone(),
+            permission_mode: self.state.draft_permission_mode.clone(),
         });
         self.focus_composer(window, cx);
     }
@@ -514,6 +585,7 @@ impl AppView {
                 .unwrap_or_else(|| (thread.info.model.clone(), thread.info.effort.clone()));
             self.state.draft_model = options.0;
             self.state.draft_effort = options.1;
+            self.state.draft_permission_mode = self.state.permission_modes.get(&thread_id).cloned().flatten();
         }
         self.state.request_history(thread_id, false);
         if self.refresh(cx) {
@@ -537,6 +609,12 @@ impl AppView {
 
     /// Esc / 关闭动作：先关浮层，没有浮层时停止回合。
     pub fn dismiss_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.model_picker_open {
+            self.model_picker_open = false;
+            self.focus_composer(window, cx);
+            cx.notify();
+            return;
+        }
         if window.has_active_sheet(cx) {
             window.close_sheet(cx);
             return;
@@ -565,6 +643,9 @@ impl AppView {
         }
         i18n_plug::apply_to_window(window, &self.state);
         i18n_plug::update_placeholder(&self.composer, &self.state, window, cx);
+        let placeholder = self.state.text("model-picker-search");
+        self.model_search
+            .update(cx, |input, cx| input.set_placeholder(placeholder, window, cx));
         self.refresh(cx);
         cx.notify();
     }
@@ -649,6 +730,330 @@ impl AppView {
         });
     }
 
+    fn model_picker_entries(&self, query: &str) -> Vec<(String, regia_protocol::methods::ProviderModel)> {
+        let query = query.trim().to_lowercase();
+        self.state
+            .providers
+            .iter()
+            .filter(|provider| provider.available)
+            .flat_map(|provider| {
+                let selected = provider.id == self.model_picker_provider;
+                let query = query.clone();
+                provider
+                    .models
+                    .iter()
+                    .filter(move |model| {
+                        (query.is_empty() && selected
+                            || !query.is_empty()
+                                && (model.id.to_lowercase().contains(&query)
+                                    || model
+                                        .display_name
+                                        .as_ref()
+                                        .is_some_and(|name| name.to_lowercase().contains(&query))
+                                    || provider.id.to_lowercase().contains(&query)))
+                            && (!model.hidden || self.model_picker_legacy_open)
+                    })
+                    .cloned()
+                    .map(|model| (provider.id.clone(), model))
+            })
+            .collect()
+    }
+
+    fn model_picker_selectable_entries(&self, query: &str) -> Vec<(String, regia_protocol::methods::ProviderModel)> {
+        let active = self.state.selected_thread().map(|thread| thread.info.provider.as_str());
+        let mut entries = self.model_picker_entries(query);
+        entries.retain(|(provider, _)| active.is_none_or(|active| active == provider));
+        entries.sort_by_key(|(_, model)| model.hidden);
+        entries
+    }
+
+    fn select_picker_model(
+        &mut self,
+        provider: String,
+        model: regia_protocol::methods::ProviderModel,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .state
+            .selected_thread()
+            .is_some_and(|thread| thread.info.provider != provider)
+        {
+            return;
+        }
+        self.state.draft_provider = provider;
+        let effort = model.default_effort.clone().or_else(|| model.efforts.first().cloned());
+        self.state.draft_model = Some(model.id.clone());
+        self.state.draft_effort = effort.clone();
+        if let Some(thread) = self.state.view.selected() {
+            self.state.agent_options.insert(thread, (Some(model.id), effort));
+        }
+        self.model_picker_open = false;
+        self.focus_composer(window, cx);
+        cx.notify();
+    }
+
+    fn model_picker(
+        &self,
+        cx: &Context<Self>,
+        provider_id: String,
+        model_label: String,
+        locked: bool,
+    ) -> impl IntoElement + use<> {
+        let open_view = cx.entity().downgrade();
+        let select_view = cx.entity().downgrade();
+        let search = self.model_search.clone();
+        let search_focus = search.read(cx).focus_handle(cx);
+        let query = search.read(cx).value().to_string();
+        let selectable = self.model_picker_selectable_entries(&query);
+        let cursor = selectable.get(self.model_picker_cursor);
+        let active_provider = self.state.selected_thread().map(|thread| thread.info.provider.clone());
+        let selected_provider = if self.model_picker_provider.is_empty() {
+            provider_id.clone()
+        } else {
+            self.model_picker_provider.clone()
+        };
+        let blocked_text = self.state.text("model-picker-locked");
+        let mut providers = v_flex().w(px(180.)).flex_shrink_0().gap_1().p_2();
+        for provider in self.state.providers.iter().filter(|provider| provider.available) {
+            let id = provider.id.clone();
+            let disabled = active_provider.as_ref().is_some_and(|active| active != &id);
+            let view = select_view.clone();
+            let mut item = Button::new(SharedString::from(format!("picker-provider:{id}")))
+                .ghost()
+                .label("")
+                .accessibility_label(provider_name(&id))
+                .w_full()
+                .disabled(disabled)
+                .when(disabled, |button| button.tooltip(blocked_text.clone()))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(provider_mark(&id))
+                        .child(provider_name(&id)),
+                )
+                .on_click(move |_, _, cx| {
+                    if let Some(view) = view.upgrade() {
+                        view.update(cx, |view, cx| {
+                            view.model_picker_provider = id.clone();
+                            view.model_picker_cursor = 0;
+                            cx.notify();
+                        });
+                    }
+                });
+            if provider.id == selected_provider {
+                item = item.secondary();
+            }
+            providers = providers.child(item);
+        }
+        let mut rows = v_flex().gap_1();
+        let mut legacy_rows = v_flex().gap_1();
+        let mut last_group = String::new();
+        for (provider, model) in self.model_picker_entries(&query) {
+            if !query.trim().is_empty() && !model.hidden && last_group != provider {
+                rows = rows.child(
+                    div()
+                        .px_2()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(provider_name(&provider)),
+                );
+                last_group = provider.clone();
+            }
+            let disabled = active_provider.as_ref().is_some_and(|active| active != &provider);
+            let chosen = self.state.draft_provider == provider
+                && self
+                    .state
+                    .draft_model
+                    .as_deref()
+                    .map_or(model.is_default, |id| id == model.id);
+            let cursor_selected = cursor.is_some_and(|(cursor_provider, cursor_model)| {
+                cursor_provider == &provider && cursor_model.id == model.id
+            });
+            let description = model.id.clone();
+            let hidden = model.hidden;
+            let view = select_view.clone();
+            let row_id = SharedString::from(format!("{}:{}", provider, model.id));
+            let label = model.display_name.clone().unwrap_or_else(|| model.id.clone());
+            let mut item = Button::new(row_id)
+                .ghost()
+                .label("")
+                .accessibility_label(label.clone())
+                .h(px(48.))
+                .w_full()
+                .disabled(disabled)
+                .when(disabled, |button| button.tooltip(blocked_text.clone()))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .items_center()
+                        .child(provider_mark(&provider))
+                        .child(v_flex().flex_1().min_w_0().items_start().child(label).when(
+                            !description.is_empty(),
+                            |row| {
+                                row.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .overflow_hidden()
+                                        .child(description),
+                                )
+                            },
+                        ))
+                        .when(chosen, |row| row.child(gpui_kit::component::IconName::Check)),
+                )
+                .on_click(move |_, window, cx| {
+                    if let Some(view) = view.upgrade() {
+                        view.update(cx, |view, cx| {
+                            view.select_picker_model(provider.clone(), model.clone(), window, cx)
+                        });
+                    }
+                });
+            if cursor_selected {
+                item = item.secondary();
+            }
+            if hidden {
+                legacy_rows = legacy_rows.child(item);
+            } else {
+                rows = rows.child(item);
+            }
+        }
+        let old_count = self
+            .state
+            .providers
+            .iter()
+            .find(|provider| provider.id == selected_provider)
+            .map_or(0, |provider| {
+                provider.models.iter().filter(|model| model.hidden).count()
+            });
+        if old_count > 0 {
+            let view = select_view.clone();
+            let text = self
+                .state
+                .text_with("model-picker-old", &[("count", old_count.to_string())]);
+            rows = rows.child(
+                Collapsible::new()
+                    .open(self.model_picker_legacy_open)
+                    .child(
+                        Button::new("picker-legacy")
+                            .ghost()
+                            .label("")
+                            .accessibility_label(text.clone())
+                            .w_full()
+                            .child(h_flex().w_full().justify_between().child(text).child(
+                                if self.model_picker_legacy_open {
+                                    gpui_kit::component::IconName::ChevronUp
+                                } else {
+                                    gpui_kit::component::IconName::ChevronDown
+                                },
+                            ))
+                            .on_click(move |_, _, cx| {
+                                if let Some(view) = view.upgrade() {
+                                    view.update(cx, |view, cx| {
+                                        view.model_picker_legacy_open = !view.model_picker_legacy_open;
+                                        cx.notify();
+                                    });
+                                }
+                            }),
+                    )
+                    .content(legacy_rows),
+            );
+        }
+        let custom_view = select_view.clone();
+        let custom_label = self.state.text("agent-custom-model");
+        let selected_thread = self.state.view.selected();
+        rows = rows.child(
+            Button::new("picker-custom")
+                .ghost()
+                .label("")
+                .accessibility_label(custom_label.clone())
+                .w_full()
+                .child(h_flex().w_full().child(custom_label))
+                .on_click(move |_, window, cx| {
+                    if let Some(view) = custom_view.upgrade() {
+                        view.update(cx, |view, cx| {
+                            view.model_picker_open = false;
+                            view.open_custom_model(selected_thread, window, cx);
+                        });
+                    }
+                }),
+        );
+        let panel = v_flex()
+            .w(px(680.))
+            .h(px(420.))
+            .child(Input::new(&search).prefix(gpui_kit::component::IconName::Search))
+            .child(
+                h_flex().items_start().flex_1().min_h_0().child(providers).child(
+                    v_flex()
+                        .h_full()
+                        .flex_1()
+                        .min_w_0()
+                        .p_2()
+                        .child(provider_name(&selected_provider))
+                        .child(rows.id("picker-model-list").flex_1().min_h_0().overflow_y_scrollbar()),
+                ),
+            );
+        let title = provider_id.clone();
+        Popover::new("model-picker")
+            .anchor(Anchor::BottomLeft)
+            .p_0()
+            .open(self.model_picker_open)
+            .track_focus(&search_focus)
+            .trigger(
+                Button::new("agent-model")
+                    .ghost()
+                    .label("")
+                    .accessibility_label(model_label.clone())
+                    .disabled(locked)
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .child(provider_mark(&provider_id))
+                            .child(model_label),
+                    ),
+            )
+            .on_open_change(move |open, window, cx| {
+                if let Some(view) = open_view.upgrade() {
+                    view.update(cx, |view, cx| {
+                        view.model_picker_open = *open;
+                        if *open {
+                            view.model_picker_provider = title.clone();
+                            view.model_picker_cursor = 0;
+                            view.model_search.update(cx, |input, cx| {
+                                input.set_value("", window, cx);
+                                input.focus(window, cx);
+                            });
+                        }
+                        cx.notify();
+                    });
+                }
+            })
+            .child(
+                panel
+                    .id("model-picker-panel")
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                        let query = this.model_search.read(cx).value();
+                        let len = this.model_picker_selectable_entries(query.as_ref()).len();
+                        match event.keystroke.key.as_str() {
+                            "down" if len > 0 => {
+                                this.model_picker_cursor = (this.model_picker_cursor + 1).min(len - 1);
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                            "up" if len > 0 => {
+                                this.model_picker_cursor = this.model_picker_cursor.saturating_sub(1);
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                            _ => {}
+                        }
+                    })),
+            )
+    }
+
     fn agent_controls(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let active_thread = self.state.view.selected();
         let selected_thread = active_thread.filter(|_| {
@@ -672,117 +1077,95 @@ impl AppView {
         let default_label = self.state.text("agent-default");
         let model_label = options
             .0
-            .clone()
+            .as_ref()
+            .map(|id| {
+                models
+                    .iter()
+                    .find(|model| &model.id == id)
+                    .and_then(|model| model.display_name.clone())
+                    .unwrap_or_else(|| id.clone())
+            })
             .or_else(|| {
                 models
                     .iter()
                     .find(|model| model.is_default)
-                    .map(|model| model.id.clone())
+                    .map(|model| model.display_name.clone().unwrap_or_else(|| model.id.clone()))
             })
             .unwrap_or_else(|| self.state.text("agent-default-model"));
         let effort_label = self.state.text_with(
             "agent-effort-value",
             &[("effort", options.1.clone().unwrap_or(default_label))],
         );
-        let efforts = models
+        let effort_model = models
             .iter()
             .find(|m| Some(&m.id) == options.0.as_ref())
             .or_else(|| models.iter().find(|m| m.is_default))
-            .or_else(|| models.first())
-            .map(|m| m.efforts.clone())
-            .unwrap_or_default();
-        let providers: Vec<_> = self
+            .or_else(|| models.first());
+        let default_effort = effort_model.and_then(|m| m.default_effort.clone());
+        let efforts = effort_model.map(|m| m.efforts.clone()).unwrap_or_default();
+        let effort_view = cx.entity().downgrade();
+        let effort_current = options.1;
+        let show_effort = effort_current.is_some() && effort_current != default_effort;
+        let permission_support = self
+            .state
+            .hello
+            .as_ref()
+            .is_some_and(|hello| hello.capabilities.iter().any(|c| c == "permission_modes"));
+        let current_permission = selected_thread
+            .and_then(|id| self.state.permission_modes.get(&id).cloned().flatten())
+            .or_else(|| self.state.draft_permission_mode.clone());
+        let permission_entries: Vec<_> = self
             .state
             .providers
             .iter()
-            .filter(|p| p.available)
-            .map(|p| p.id.clone())
-            .collect();
-        let draft_provider = self.state.draft_provider.clone();
-        let provider_view = cx.entity().downgrade();
-        let model_view = cx.entity().downgrade();
-        let custom_label = self.state.text("agent-custom-model");
-        let effort_view = cx.entity().downgrade();
-        let model_current = options.0;
-        let effort_current = options.1;
+            .find(|p| p.id == provider_id)
+            .map(|p| {
+                p.permission_modes
+                    .iter()
+                    .map(|mode| {
+                        let (label, description) = permission_text_keys(&mode.id);
+                        (
+                            mode.id.clone(),
+                            self.state.text_with(
+                                "permission-item",
+                                &[
+                                    ("label", self.state.text(label)),
+                                    ("description", self.state.text(description)),
+                                ],
+                            ),
+                            mode.dangerous,
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let selected_danger = permission_entries
+            .iter()
+            .any(|(id, _, danger)| *danger && Some(id) == current_permission.as_ref());
+        let permission_value = current_permission
+            .as_deref()
+            .map(|id| self.state.text(permission_text_keys(id).0))
+            .unwrap_or_else(|| self.state.text("permission-default"));
+        let permission_label = permission_value;
+        let permission_view = cx.entity().downgrade();
+        let confirm_title = self.state.text("permission-confirm");
+        let confirm_action = self.state.text("permission-confirm-action");
+        let cancel_label = self.state.text("agent-cancel");
+        let danger_color = cx.theme().danger;
         let locked = selected_thread.is_some_and(|id| self.pending_send.contains_key(&id));
         h_flex()
             .gap_1()
             .items_center()
-            .child(
-                Button::new("agent-provider")
-                    .outline()
-                    .label(draft_provider.clone())
-                    .dropdown_caret(true)
-                    .dropdown_menu(move |mut menu, _, _| {
-                        for provider in providers.clone() {
-                            let view = provider_view.clone();
-                            let checked = provider == draft_provider;
-                            menu = menu.item(PopupMenuItem::new(provider.clone()).checked(checked).on_click(
-                                move |_, _, cx| {
-                                    if let Some(view) = view.upgrade() {
-                                        view.update(cx, |view, cx| {
-                                            view.state.draft_provider = provider.clone();
-                                            view.state.draft_model = None;
-                                            view.state.draft_effort = None;
-                                            cx.notify();
-                                        });
-                                    }
-                                },
-                            ));
-                        }
-                        menu
-                    }),
-            )
-            .child(
-                Button::new("agent-model")
-                    .outline()
-                    .label(model_label)
-                    .dropdown_caret(true)
-                    .disabled(locked)
-                    .dropdown_menu(move |mut menu, _, _| {
-                        for model in models.clone() {
-                            let view = model_view.clone();
-                            let checked = model_current.as_deref() == Some(model.id.as_str());
-                            menu = menu.item(PopupMenuItem::new(model.id.clone()).checked(checked).on_click(
-                                move |_, _, cx| {
-                                    if let Some(view) = view.upgrade() {
-                                        view.update(cx, |view, cx| {
-                                            if let Some(id) = selected_thread {
-                                                let value = view.state.agent_options.entry(id).or_default();
-                                                value.0 = Some(model.id.clone());
-                                                value.1 = model
-                                                    .default_effort
-                                                    .clone()
-                                                    .or_else(|| model.efforts.first().cloned());
-                                                view.state.draft_model = value.0.clone();
-                                                view.state.draft_effort = value.1.clone();
-                                            } else {
-                                                view.state.draft_model = Some(model.id.clone());
-                                                view.state.draft_effort = model
-                                                    .default_effort
-                                                    .clone()
-                                                    .or_else(|| model.efforts.first().cloned());
-                                            }
-                                            cx.notify();
-                                        });
-                                    }
-                                },
-                            ));
-                        }
-                        let view = model_view.clone();
-                        menu.item(PopupMenuItem::new(custom_label.clone()).on_click(move |_, window, cx| {
-                            if let Some(view) = view.upgrade() {
-                                view.update(cx, |view, cx| view.open_custom_model(selected_thread, window, cx));
-                            }
-                        }))
-                    }),
-            )
+            .child(self.model_picker(cx, provider_id.clone(), model_label, locked))
             .child(
                 Button::new("agent-effort")
-                    .outline()
-                    .label(effort_label)
-                    .dropdown_caret(true)
+                    .ghost()
+                    .icon(gpui_kit::assets::IconName::Brain)
+                    .accessibility_label(effort_label.clone())
+                    .tooltip(effort_label)
+                    .when(show_effort, |button| {
+                        button.label(effort_current.clone().unwrap_or_default())
+                    })
                     .disabled(locked || efforts.is_empty())
                     .dropdown_menu(move |mut menu, _, _| {
                         for effort in efforts.clone() {
@@ -808,6 +1191,64 @@ impl AppView {
                         menu
                     }),
             )
+            .when(permission_support && !permission_entries.is_empty(), |row| {
+                row.child(
+                    Button::new("agent-permission")
+                        .ghost()
+                        .icon(gpui_kit::assets::IconName::Shield)
+                        .label(permission_label)
+                        .when(selected_danger, |button| button.text_color(danger_color))
+                        .dropdown_caret(true)
+                        .disabled(locked)
+                        .dropdown_menu(move |mut menu, _, _| {
+                            for (id, label, dangerous) in permission_entries.clone() {
+                                let view = permission_view.clone();
+                                let checked = current_permission.as_deref().unwrap_or("default") == id.as_str();
+                                let title = confirm_title.clone();
+                                let action = confirm_action.clone();
+                                let cancel = cancel_label.clone();
+                                let item = PopupMenuItem::new(label).checked(checked);
+                                let item = if dangerous { item.danger() } else { item };
+                                menu = menu.item(item.on_click(move |_, window, cx| {
+                                    let selected = id.clone();
+                                    let view = view.clone();
+                                    let apply = move |cx: &mut App| {
+                                        if let Some(view) = view.upgrade() {
+                                            view.update(cx, |view, cx| {
+                                                if let Some(thread) = selected_thread {
+                                                    view.state.permission_modes.insert(thread, Some(selected.clone()));
+                                                }
+                                                view.state.draft_permission_mode = Some(selected.clone());
+                                                cx.notify();
+                                            });
+                                        }
+                                    };
+                                    if dangerous && !checked {
+                                        let title = title.clone();
+                                        let action = action.clone();
+                                        let cancel = cancel.clone();
+                                        window.open_alert_dialog(cx, move |dialog, _, _| {
+                                            let apply = apply.clone();
+                                            dialog
+                                                .confirm()
+                                                .title(title.clone())
+                                                .ok_text(action.clone())
+                                                .cancel_text(cancel.clone())
+                                                .ok_variant(ButtonVariant::Danger)
+                                                .on_ok(move |_, _, cx| {
+                                                    apply(cx);
+                                                    true
+                                                })
+                                        });
+                                    } else {
+                                        apply(cx);
+                                    }
+                                }));
+                            }
+                            menu
+                        }),
+                )
+            })
     }
 
     fn send_message(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -837,6 +1278,7 @@ impl AppView {
             text: text.clone(),
             model,
             effort,
+            permission_mode: self.state.permission_modes.get(&thread_id).cloned().flatten(),
         }) {
             self.pending_send.insert(
                 thread_id,

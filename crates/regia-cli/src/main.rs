@@ -54,8 +54,8 @@ async fn run() -> Result<()> {
             "--socket" => socket = Some(input.next().context("missing --socket value")?),
             "--connect-cmd" => connect = Some(input.next().context("missing --connect-cmd value")?),
             "--connect-argv" => argv.push(input.next().context("missing --connect-argv value")?),
-            "--provider" | "--cwd" | "--workspace" | "--name" | "--model" | "--effort" | "--title" | "--after"
-            | "--thread" => {
+            "--provider" | "--cwd" | "--workspace" | "--name" | "--model" | "--effort" | "--permission-mode"
+            | "--title" | "--after" | "--thread" => {
                 let value = input.next().with_context(|| format!("missing {arg} value"))?;
                 args.push(arg);
                 args.push(value);
@@ -94,7 +94,8 @@ async fn run() -> Result<()> {
         mut name,
         mut model,
         mut effort,
-    ) = (None, None, None, None, None, None, None, None, None);
+        mut permission_mode,
+    ) = (None, None, None, None, None, None, None, None, None, None);
     let mut positional = Vec::new();
     let mut args_iter = args.into_iter();
     positional.extend(args_iter.by_ref().take(2));
@@ -109,6 +110,10 @@ async fn run() -> Result<()> {
             }
             (Some("thread"), Some("new"), "--effort") | (Some("thread"), Some("send"), "--effort") => {
                 effort = Some(args_iter.next().context("missing --effort value")?)
+            }
+            (Some("thread"), Some("new"), "--permission-mode")
+            | (Some("thread"), Some("send"), "--permission-mode") => {
+                permission_mode = Some(args_iter.next().context("missing --permission-mode value")?)
             }
             (Some("thread"), Some("send"), "--no-follow") => no_follow = true,
             (Some("thread"), Some("new"), "--provider") => {
@@ -183,7 +188,17 @@ async fn run() -> Result<()> {
             {
                 bail!("daemon does not support model or effort selection");
             }
-            call(&client, methods::THREAD_CREATE, json!({"command_id":command,"provider":provider.context("missing --provider")?,"cwd":cwd,"title":title,"model":model,"effort":effort}), json_mode).await?;
+            if permission_mode.is_some()
+                && !client
+                    .hello()
+                    .await?
+                    .capabilities
+                    .iter()
+                    .any(|capability| capability == "permission_modes")
+            {
+                bail!("daemon does not support permission mode selection");
+            }
+            call(&client, methods::THREAD_CREATE, json!({"command_id":command,"provider":provider.context("missing --provider")?,"cwd":cwd,"title":title,"model":model,"effort":effort,"permission_mode":permission_mode}), json_mode).await?;
         }
         ["thread", "list"] => call(&client, methods::THREAD_LIST, json!({}), json_mode).await?,
         ["thread", "show", id] => {
@@ -224,6 +239,16 @@ async fn run() -> Result<()> {
             {
                 bail!("daemon does not support model or effort selection");
             }
+            if permission_mode.is_some()
+                && !client
+                    .hello()
+                    .await?
+                    .capabilities
+                    .iter()
+                    .any(|capability| capability == "permission_modes")
+            {
+                bail!("daemon does not support permission mode selection");
+            }
             let id = ThreadId(Uuid::parse_str(id)?);
             let mut subscription = if no_follow {
                 None
@@ -233,7 +258,7 @@ async fn run() -> Result<()> {
             let result: Value = client
                 .request(
                     methods::THREAD_SEND,
-                    &json!({"command_id":command,"thread_id":id,"text":text,"model":model,"effort":effort}),
+                    &json!({"command_id":command,"thread_id":id,"text":text,"model":model,"effort":effort,"permission_mode":permission_mode}),
                 )
                 .await?;
             if no_follow || json_mode {

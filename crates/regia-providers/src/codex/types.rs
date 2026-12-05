@@ -167,7 +167,11 @@ pub enum SandboxMode {
 pub struct ThreadStartParams {
     pub cwd: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ephemeral: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_policy: Option<AskForApproval>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approvals_reviewer: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<SandboxMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -190,6 +194,8 @@ pub struct ThreadResumeParams {
     pub cwd: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_policy: Option<AskForApproval>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approvals_reviewer: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<SandboxMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -227,12 +233,39 @@ pub enum UserInput {
     Text { text: String },
 }
 
+/// Per-turn sandbox policy accepted by `turn/start`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum SandboxPolicy {
+    ReadOnly {
+        #[serde(rename = "networkAccess")]
+        network_access: bool,
+    },
+    WorkspaceWrite {
+        #[serde(rename = "writableRoots")]
+        writable_roots: Vec<String>,
+        #[serde(rename = "networkAccess")]
+        network_access: bool,
+        #[serde(rename = "excludeTmpdirEnvVar")]
+        exclude_tmpdir_env_var: bool,
+        #[serde(rename = "excludeSlashTmp")]
+        exclude_slash_tmp: bool,
+    },
+    DangerFullAccess,
+}
+
 /// `turn/start` 参数。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TurnStartParams {
     pub thread_id: String,
     pub input: Vec<UserInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_policy: Option<AskForApproval>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approvals_reviewer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_policy: Option<SandboxPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

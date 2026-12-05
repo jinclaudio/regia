@@ -244,6 +244,7 @@ mod tests {
     fn picks_first_available_provider() {
         let providers = vec![
             ProviderInfo {
+                permission_modes: Vec::new(),
                 models: Vec::new(),
                 id: "codex".into(),
                 available: false,
@@ -252,6 +253,7 @@ mod tests {
                 unavailable_reason: Some("not on PATH".into()),
             },
             ProviderInfo {
+                permission_modes: Vec::new(),
                 models: Vec::new(),
                 id: "claude_code".into(),
                 available: true,

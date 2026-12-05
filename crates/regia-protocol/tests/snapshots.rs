@@ -211,6 +211,7 @@ fn method_param_snapshots() {
         ThreadCreateParams {
             model: None,
             effort: None,
+            permission_mode: None,
             command_id: command(),
             provider: "claude-code".into(),
             cwd: "/home/user/project".into(),
@@ -222,6 +223,7 @@ fn method_param_snapshots() {
         ThreadCreateParams {
             model: None,
             effort: None,
+            permission_mode: None,
             command_id: command(),
             provider: "codex".into(),
             cwd: "/tmp".into(),
@@ -233,6 +235,7 @@ fn method_param_snapshots() {
         ThreadSendParams {
             model: None,
             effort: None,
+            permission_mode: None,
             command_id: command(),
             thread_id: thread(),
             text: "run the tests".into(),
@@ -318,6 +321,7 @@ fn method_param_snapshots() {
             workspace_id: None,
             model: None,
             effort: None,
+            permission_mode: None,
             thread_id: thread(),
             provider: "claude-code".into(),
             cwd: "/home/user/project".into(),
@@ -332,6 +336,7 @@ fn method_param_snapshots() {
     assert_json_snapshot!(
         "provider_info",
         ProviderInfo {
+            permission_modes: Vec::new(),
             models: Vec::new(),
             id: "claude-code".into(),
             available: true,

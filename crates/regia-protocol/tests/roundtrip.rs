@@ -117,3 +117,28 @@ fn session_level_envelope_omits_turn_id() {
         "protocol.md must document that session-level events omit turn_id"
     );
 }
+
+#[test]
+fn permission_mode_roundtrips_and_legacy_requests_omit_it() {
+    let input = methods::ThreadSendParams {
+        command_id: CommandId::new(),
+        thread_id: ThreadId::new(),
+        text: "hello".into(),
+        model: None,
+        effort: None,
+        permission_mode: Some("read-only".into()),
+    };
+    let mut wire = serde_json::to_value(&input).unwrap();
+    assert_eq!(wire["permission_mode"], "read-only");
+    assert_eq!(
+        serde_json::from_value::<methods::ThreadSendParams>(wire.clone()).unwrap(),
+        input
+    );
+    wire.as_object_mut().unwrap().remove("permission_mode");
+    assert!(
+        serde_json::from_value::<methods::ThreadSendParams>(wire)
+            .unwrap()
+            .permission_mode
+            .is_none()
+    );
+}

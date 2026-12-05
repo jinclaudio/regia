@@ -16,6 +16,8 @@ pub struct TurnInput {
     pub text: String,
     pub model: Option<String>,
     pub effort: Option<String>,
+    /// Provider-specific mode to apply when this turn starts.
+    pub permission_mode: Option<String>,
 }
 
 impl TurnInput {
@@ -24,6 +26,7 @@ impl TurnInput {
             text: text.into(),
             model: None,
             effort: None,
+            permission_mode: None,
         }
     }
 }

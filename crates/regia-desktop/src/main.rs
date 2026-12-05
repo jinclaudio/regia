@@ -60,7 +60,7 @@ fn main() {
     init_logging();
     let startup = Startup::from_args(std::env::args().skip(1));
 
-    let app = gpui_kit::application().with_assets(gpui_kit::assets::Assets);
+    let app = gpui_kit::application().with_assets(regia_desktop::assets::Assets);
 
     app.run(move |cx| {
         gpui_kit::init(cx);

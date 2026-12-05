@@ -286,6 +286,7 @@ class Server:
             respond(
                 request_id,
                 {
+                    **self.script.get("threadDefaults", {}),
                     "thread": {
                         # `resumeThreadId` 让服务端在恢复时返回与请求不同的 id（防御性路径）。
                         "id": (
