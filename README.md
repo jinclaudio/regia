@@ -47,3 +47,9 @@ cargo build -p regia-desktop
 | `regia-client` | 客户端库 |
 | `regia-cli` | `regia` 调试 CLI |
 | `regia-desktop` | GPUI 桌面客户端 |
+
+## 许可证
+
+[Apache License 2.0](LICENSE)。
+
+`.agents/skills/` 中的第三方内容保留各自许可：`gpui-kit` 与 `gpui-kit-design-guides` 来自 [longbridge/gpui-kit](https://github.com/longbridge/gpui-kit)（代码与片段 Apache-2.0，文档正文 CC BY 4.0，署名 GPUI Kit），来源说明见 [GPUI-SKILLS-SOURCE.md](.agents/skills/GPUI-SKILLS-SOURCE.md)；`openspec-*` 技能为 MIT。
