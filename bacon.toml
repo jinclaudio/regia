@@ -1,0 +1,10 @@
+[jobs.desktop]
+command = ["cargo", "run", "-p", "regia-desktop", "--bin", "regia-desktop"]
+default_watch = false
+watch = ["crates/regia-desktop/src", "crates/regia-desktop/locales", "crates/regia-client/src", "crates/regia-protocol/src"]
+on_change_strategy = "kill_then_restart"
+need_stdout = true
+
+[jobs.desktop.env]
+REGIA_THEMES_DIR = "crates/regia-desktop/themes"
+RUST_LOG = "info"

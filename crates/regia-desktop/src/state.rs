@@ -1182,6 +1182,9 @@ impl AppState {
         match self.connection() {
             ConnectionState::Connecting => "status-connecting",
             ConnectionState::Connected => "status-connected",
+            ConnectionState::Offline { reason: Some(reason) } if reason == "protocol_incompatible" => {
+                "error-protocol_incompatible"
+            }
             ConnectionState::Offline { .. } => "status-offline",
             ConnectionState::Reconnecting => "status-reconnecting",
             ConnectionState::DaemonUnavailable => "status-daemon-unavailable",
@@ -2502,6 +2505,16 @@ mod tests {
         assert!(matches!(commands.try_recv(), Ok(UiCommand::RefreshProviders)));
         assert!(!state.apply_notification(Notification::Recovered(2)));
         assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn incompatible_daemon_has_specific_status() {
+        let backend = Arc::new(MockBackend::spawn(MockOptions::instant(MockScript::TextOnly)));
+        let (mut state, _) = AppState::new(backend);
+        state.apply_notification(Notification::Connection(ConnectionState::Offline {
+            reason: Some("protocol_incompatible".into()),
+        }));
+        assert_eq!(state.connection_key(), "error-protocol_incompatible");
     }
 
     #[test]

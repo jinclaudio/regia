@@ -1063,7 +1063,7 @@ impl Render for AppView {
                                                 .items_center()
                                                 .justify_between()
                                                 .gap_2()
-                                                .rounded_sm()
+                                                .rounded(theme.radius / 2.)
                                                 .bg(theme.danger.opacity(0.08))
                                                 .px_2()
                                                 .py_1()

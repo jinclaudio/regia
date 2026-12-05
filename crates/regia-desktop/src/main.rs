@@ -12,7 +12,7 @@
 use std::sync::Arc;
 
 use gpui_kit::AppContext as _;
-use gpui_kit::component::{ActiveTheme as _, Theme};
+use gpui_kit::component::{ActiveTheme as _, Theme, ThemeRegistry};
 
 use regia_desktop::backend::{Backend, MockBackend, RealBackend};
 use regia_desktop::cli::Startup;
@@ -20,6 +20,35 @@ use regia_desktop::ui::{self, AppView, DriverMode};
 
 /// 崩溃信息里的定位标签，不是用户可见文案。
 const MAIN_WINDOW: &str = "regia-desktop:main-window";
+const EMBEDDED_THEMES: &str = include_str!("../themes/regia.json");
+
+fn init_themes(cx: &mut gpui_kit::App) {
+    if let Err(error) = ThemeRegistry::global_mut(cx).load_themes_from_str(EMBEDDED_THEMES) {
+        tracing::error!(%error, "failed to load embedded themes");
+        return;
+    }
+    let registry = ThemeRegistry::global(cx);
+    let light = registry.themes().get("Regia-Light").cloned();
+    let dark = registry.themes().get("Regia-Dark").cloned();
+    Theme::update(cx, |theme| {
+        if let Some(light) = light {
+            theme.light_theme = light;
+        }
+        if let Some(dark) = dark {
+            theme.dark_theme = dark;
+        }
+    });
+    Theme::sync_system_appearance(None, cx);
+
+    let directory = std::env::var_os("REGIA_THEMES_DIR")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".config/regia/themes")));
+    if let Some(directory) = directory.filter(|directory| directory.is_dir())
+        && let Err(error) = ThemeRegistry::watch_dir(directory, cx, |_| {})
+    {
+        tracing::error!(%error, "failed to watch themes");
+    }
+}
 
 fn init_logging() {
     use tracing_subscriber::{EnvFilter, fmt};
@@ -36,7 +65,7 @@ fn main() {
     app.run(move |cx| {
         gpui_kit::init(cx);
         // 主题跟随系统；窗口创建后 GPUI 还会按窗口外观再同步一次。
-        Theme::sync_system_appearance(None, cx);
+        init_themes(cx);
         ui::install(cx);
 
         let backend: Arc<dyn Backend> = if startup.mock {
@@ -62,4 +91,20 @@ fn main() {
 
         tracing::debug!(theme = %cx.theme().theme_name(), "regia-desktop started");
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_themes_parse_and_invalid_json_preserves_registry() {
+        let mut registry = ThemeRegistry::default();
+        registry.load_themes_from_str(EMBEDDED_THEMES).unwrap();
+        let light = registry.themes().get("Regia-Light").unwrap().clone();
+        let dark = registry.themes().get("Regia-Dark").unwrap().clone();
+        assert!(registry.load_themes_from_str("{ invalid json").is_err());
+        assert!(std::rc::Rc::ptr_eq(&light, &registry.themes()["Regia-Light"]));
+        assert!(std::rc::Rc::ptr_eq(&dark, &registry.themes()["Regia-Dark"]));
+    }
 }
