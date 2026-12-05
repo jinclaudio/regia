@@ -164,7 +164,6 @@ pub fn render(
             this.child(
                 Button::new("workspace-add")
                     .ghost()
-                    .xsmall()
                     .icon(IconName::Plus)
                     .label(state.text("workspace-add"))
                     .on_click(on_add),
@@ -173,7 +172,6 @@ pub fn render(
         .child(
             Button::new("open-settings")
                 .ghost()
-                .xsmall()
                 .icon(IconName::Settings)
                 .accessibility_label(state.text("settings-title"))
                 .tooltip(state.text("settings-title"))
@@ -241,7 +239,6 @@ pub fn render(
                         .child(
                             Button::new(("workspace-new-thread", seed))
                                 .ghost()
-                                .xsmall()
                                 .icon(IconName::Plus)
                                 .accessibility_label(new_label.clone())
                                 .tooltip(new_label.clone())

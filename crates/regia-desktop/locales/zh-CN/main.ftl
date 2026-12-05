@@ -128,6 +128,7 @@ agent-provider = 新会话 Agent
 agent-model = 模型
 agent-effort = 思考等级
 agent-default = 默认
+agent-effort-value = 思考：{ $effort }
 agent-default-model = 默认模型
 
 status-model = 模型：{ $model }

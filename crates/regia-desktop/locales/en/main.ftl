@@ -129,7 +129,8 @@ status-workspace = Workspace: { $workspace }
 agent-provider = New thread agent
 agent-model = Model
 agent-effort = Thinking
-agent-default = Default
+agent-default = default
+agent-effort-value = Effort: { $effort }
 agent-default-model = Default model
 
 status-model = Model: { $model }

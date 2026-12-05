@@ -680,7 +680,10 @@ impl AppView {
                     .map(|model| model.id.clone())
             })
             .unwrap_or_else(|| self.state.text("agent-default-model"));
-        let effort_label = options.1.clone().unwrap_or(default_label);
+        let effort_label = self.state.text_with(
+            "agent-effort-value",
+            &[("effort", options.1.clone().unwrap_or(default_label))],
+        );
         let efforts = models
             .iter()
             .find(|m| Some(&m.id) == options.0.as_ref())
@@ -709,9 +712,8 @@ impl AppView {
             .child(
                 Button::new("agent-provider")
                     .outline()
-                    .xsmall()
                     .label(draft_provider.clone())
-                    .icon(gpui_kit::assets::IconName::ChevronDown)
+                    .dropdown_caret(true)
                     .dropdown_menu(move |mut menu, _, _| {
                         for provider in providers.clone() {
                             let view = provider_view.clone();
@@ -735,9 +737,8 @@ impl AppView {
             .child(
                 Button::new("agent-model")
                     .outline()
-                    .xsmall()
                     .label(model_label)
-                    .icon(gpui_kit::assets::IconName::ChevronDown)
+                    .dropdown_caret(true)
                     .disabled(locked)
                     .dropdown_menu(move |mut menu, _, _| {
                         for model in models.clone() {
@@ -780,9 +781,8 @@ impl AppView {
             .child(
                 Button::new("agent-effort")
                     .outline()
-                    .xsmall()
                     .label(effort_label)
-                    .icon(gpui_kit::assets::IconName::ChevronDown)
+                    .dropdown_caret(true)
                     .disabled(locked || efforts.is_empty())
                     .dropdown_menu(move |mut menu, _, _| {
                         for effort in efforts.clone() {
@@ -1158,7 +1158,6 @@ impl Render for AppView {
                                                         this.child(
                                                             Button::new("composer-send")
                                                                 .primary()
-                                                                .small()
                                                                 .icon(gpui_kit::assets::IconName::ArrowUp)
                                                                 .label(self.state.text(
                                                                     if self.state.view.selected().is_some_and(|id| {
@@ -1177,7 +1176,6 @@ impl Render for AppView {
                                                         this.child(
                                                             Button::new("composer-stop")
                                                                 .outline()
-                                                                .small()
                                                                 .icon(gpui_kit::assets::IconName::Square)
                                                                 .label(self.state.text("composer-stop"))
                                                                 .tooltip(self.state.text("composer-shortcut-stop"))

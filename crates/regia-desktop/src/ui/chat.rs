@@ -859,11 +859,12 @@ fn render_row(
     let app_for_prepaint = app.clone();
     let mut container = v_flex().w_full().max_w(px(760.)).mx_auto().min_w_0().gap_2().px_1();
     if index > 0 {
-        let follows_user = chat
-            .read(cx)
-            .row(index - 1)
-            .is_some_and(|(_, row)| matches!(row, ChatRow::User { .. }));
-        container = if matches!(row, ChatRow::User { .. }) || follows_user {
+        let previous = chat.read(cx).row(index - 1).map(|(_, row)| row);
+        container = if matches!(row, ChatRow::User { .. }) && matches!(previous, Some(ChatRow::Footer { .. })) {
+            // The medium icon button makes the footer taller than its 12px text.
+            // Account for that extra height so the visible gap remains 24px.
+            container.pt(px(14.))
+        } else if matches!(row, ChatRow::User { .. }) || matches!(previous, Some(ChatRow::User { .. })) {
             container.pt(px(24.))
         } else {
             container.pt(px(8.))
@@ -929,7 +930,6 @@ fn render_row(
                     .child(
                         Button::new(("copy-assistant", assistant_id.0))
                             .ghost()
-                            .xsmall()
                             .icon(IconName::Copy)
                             .accessibility_label(labels.copy_message.clone())
                             .tooltip(labels.copy_message.clone())
