@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, TitleBar, WindowExt as _,
+    ActiveTheme as _, Disableable as _, Sizable as _, TitleBar, WindowExt as _,
     button::{Button, ButtonVariants as _},
     dialog::DialogFooter,
     h_flex,
@@ -425,7 +425,22 @@ impl AppView {
             && let Some(row) = thread.row_index(row_id).and_then(|index| thread.row_at(index))
             && let crate::model::RowKind::AssistantText { text } = &row.kind
         {
-            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+            let content = match row.turn_id {
+                Some(turn_id) => thread
+                    .rows()
+                    .iter()
+                    .filter_map(|entry| {
+                        if entry.turn_id == Some(turn_id)
+                            && let crate::model::RowKind::AssistantText { text } = &entry.kind
+                        {
+                            return Some(text.as_str());
+                        }
+                        None
+                    })
+                    .collect::<String>(),
+                None => text.clone(),
+            };
+            cx.write_to_clipboard(ClipboardItem::new_string(content));
         }
     }
 
@@ -655,16 +670,17 @@ impl AppView {
             (self.state.draft_model.clone(), self.state.draft_effort.clone())
         };
         let default_label = self.state.text("agent-default");
-        let model_label = format!(
-            "{}: {}",
-            self.state.text("agent-model"),
-            options.0.as_deref().unwrap_or(&default_label)
-        );
-        let effort_label = format!(
-            "{}: {}",
-            self.state.text("agent-effort"),
-            options.1.as_deref().unwrap_or(&default_label)
-        );
+        let model_label = options
+            .0
+            .clone()
+            .or_else(|| {
+                models
+                    .iter()
+                    .find(|model| model.is_default)
+                    .map(|model| model.id.clone())
+            })
+            .unwrap_or_else(|| self.state.text("agent-default-model"));
+        let effort_label = options.1.clone().unwrap_or(default_label);
         let efforts = models
             .iter()
             .find(|m| Some(&m.id) == options.0.as_ref())
@@ -692,9 +708,10 @@ impl AppView {
             .items_center()
             .child(
                 Button::new("agent-provider")
-                    .ghost()
+                    .outline()
                     .xsmall()
-                    .label(format!("{}: {}", self.state.text("agent-provider"), draft_provider))
+                    .label(draft_provider.clone())
+                    .icon(gpui_kit::assets::IconName::ChevronDown)
                     .dropdown_menu(move |mut menu, _, _| {
                         for provider in providers.clone() {
                             let view = provider_view.clone();
@@ -717,9 +734,10 @@ impl AppView {
             )
             .child(
                 Button::new("agent-model")
-                    .ghost()
+                    .outline()
                     .xsmall()
                     .label(model_label)
+                    .icon(gpui_kit::assets::IconName::ChevronDown)
                     .disabled(locked)
                     .dropdown_menu(move |mut menu, _, _| {
                         for model in models.clone() {
@@ -761,9 +779,10 @@ impl AppView {
             )
             .child(
                 Button::new("agent-effort")
-                    .ghost()
+                    .outline()
                     .xsmall()
                     .label(effort_label)
+                    .icon(gpui_kit::assets::IconName::ChevronDown)
                     .disabled(locked || efforts.is_empty())
                     .dropdown_menu(move |mut menu, _, _| {
                         for effort in efforts.clone() {
@@ -843,7 +862,6 @@ impl Focusable for AppView {
 impl Render for AppView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let rows = sidebar::rows(&self.state);
         let chat_open = self.state.selected_thread().is_some();
         let busy = self
             .state
@@ -962,32 +980,17 @@ impl Render for AppView {
 
         v_flex()
             .size_full()
+            .font({
+                let mut font = gpui_kit::font(theme.font_family.clone());
+                font.fallbacks = Some(FontFallbacks::from_fonts(vec![crate::CJK_FALLBACK_FONT.into()]));
+                font
+            })
             .bg(theme.background)
             .text_color(theme.foreground)
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|this, _: &super::actions::StopTurn, window, cx| this.dismiss_overlay(window, cx)))
             .on_action(
                 cx.listener(|this, _: &super::actions::DismissOverlay, window, cx| this.dismiss_overlay(window, cx)),
-            )
-            .child(
-                TitleBar::new().child(
-                    h_flex()
-                        .w_full()
-                        .px_3()
-                        .items_center()
-                        .justify_between()
-                        .child(div().text_sm().font_semibold().child(self.state.text("window-title")))
-                        .child(
-                            Button::new("open-settings")
-                                .ghost()
-                                .xsmall()
-                                .icon(gpui_kit::assets::IconName::Settings)
-                                // tooltip 不是可访问名称：图标按钮必须显式给名称。
-                                .accessibility_label(self.state.text("settings-title"))
-                                .tooltip(self.state.text("settings-title"))
-                                .on_click(on_settings),
-                        ),
-                ),
             )
             .child(
                 h_flex()
@@ -1000,11 +1003,11 @@ impl Render for AppView {
                             .w(px(SIDEBAR_WIDTH))
                             .flex_shrink_0()
                             .child(sidebar::render(
-                                &self.state,
-                                &rows,
+                                (&self.state, theme.danger),
                                 on_new,
                                 on_select,
                                 on_add,
+                                on_settings,
                                 on_workspace_new,
                                 on_toggle,
                             )),
@@ -1135,34 +1138,41 @@ impl Render for AppView {
                                     .when_some(self.state.notice_text(), |this, notice| {
                                         this.child(div().text_xs().text_color(theme.warning).child(notice))
                                     })
-                                    .when(agent_support, |this| this.child(agent_controls))
                                     .child(
-                                        h_flex()
+                                        v_flex()
                                             .w_full()
-                                            .items_end()
-                                            .gap_2()
-                                            .child(div().flex_1().min_w_0().child(self.composer.clone()))
+                                            .max_w(px(760.))
+                                            .mx_auto()
+                                            .border_1()
+                                            .border_color(theme.border)
+                                            .rounded(theme.radius)
+                                            .p_2()
+                                            .child(self.composer.clone())
                                             .child(
                                                 h_flex()
                                                     .gap_1()
                                                     .items_center()
-                                                    .child(
-                                                        Button::new("composer-send")
-                                                            .primary()
-                                                            .small()
-                                                            .icon(gpui_kit::assets::IconName::ArrowUp)
-                                                            .label(self.state.text(
-                                                                if self.state.view.selected().is_some_and(|id| {
-                                                                    self.pending_send.contains_key(&id)
-                                                                }) {
-                                                                    "composer-retry"
-                                                                } else {
-                                                                    "composer-send"
-                                                                },
-                                                            ))
-                                                            .disabled(!can_send)
-                                                            .on_click(on_send),
-                                                    )
+                                                    .justify_between()
+                                                    .when(agent_support, |this| this.child(agent_controls))
+                                                    .when(!busy, |this| {
+                                                        this.child(
+                                                            Button::new("composer-send")
+                                                                .primary()
+                                                                .small()
+                                                                .icon(gpui_kit::assets::IconName::ArrowUp)
+                                                                .label(self.state.text(
+                                                                    if self.state.view.selected().is_some_and(|id| {
+                                                                        self.pending_send.contains_key(&id)
+                                                                    }) {
+                                                                        "composer-retry"
+                                                                    } else {
+                                                                        "composer-send"
+                                                                    },
+                                                                ))
+                                                                .disabled(!can_send)
+                                                                .on_click(on_send),
+                                                        )
+                                                    })
                                                     .when(busy, |this| {
                                                         this.child(
                                                             Button::new("composer-stop")
@@ -1176,7 +1186,7 @@ impl Render for AppView {
                                                     }),
                                             ),
                                     )
-                                    .when(busy || !chat_open, |this| {
+                                    .when(!chat_open, |this| {
                                         this.child(div().text_xs().text_color(theme.muted_foreground).child(if busy {
                                             self.state.text("composer-busy-hint")
                                         } else {

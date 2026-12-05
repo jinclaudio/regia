@@ -5,16 +5,17 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _, StyledExt as _,
+    Collapsible, Icon, Sizable as _, StyledExt as _,
     button::Button,
     button::ButtonVariants as _,
     h_flex,
-    sidebar::{Sidebar, SidebarGroup, SidebarHeader, SidebarMenu, SidebarMenuItem},
+    sidebar::{Sidebar, SidebarFooter, SidebarGroup, SidebarHeader, SidebarItem, SidebarMenu, SidebarMenuItem},
+    tooltip::Tooltip,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-use crate::model::ThreadPhase;
+use crate::model::{RowKind, ThreadPhase};
 use crate::state::AppState;
 
 /// 一行的展示数据：由 `AppState` 派生，避免在渲染里读协议细节。
@@ -28,6 +29,36 @@ pub struct ThreadRow {
     pub status_key: &'static str,
     pub busy: bool,
     pub selected: bool,
+}
+
+/// SidebarGroup has no label-tooltip API; keep its kit behavior and attach the
+/// workspace path to the surrounding group as a managed tooltip.
+#[derive(Clone)]
+struct WorkspaceGroup {
+    group: SidebarGroup<SidebarMenu>,
+    path: Option<SharedString>,
+}
+
+impl Collapsible for WorkspaceGroup {
+    fn is_collapsed(&self) -> bool {
+        self.group.is_collapsed()
+    }
+    fn collapsed(mut self, collapsed: bool) -> Self {
+        self.group = self.group.collapsed(collapsed);
+        self
+    }
+}
+
+impl SidebarItem for WorkspaceGroup {
+    fn render(self, id: impl Into<ElementId>, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let id = id.into();
+        div()
+            .id((id.clone(), "workspace-group-tooltip"))
+            .when_some(self.path, |this, path| {
+                this.tooltip(move |window, cx| Tooltip::new(path.clone()).build(window, cx))
+            })
+            .child(self.group.render(id, window, cx))
+    }
 }
 
 /// Thread 状态 → 文案 key。
@@ -54,6 +85,14 @@ pub fn rows(state: &AppState) -> Vec<ThreadRow> {
                 .title
                 .clone()
                 .filter(|title| !title.trim().is_empty())
+                .or_else(|| {
+                    thread.rows().iter().find_map(|row| match &row.kind {
+                        RowKind::UserMessage { text } if !text.trim().is_empty() => {
+                            Some(text.trim().chars().take(24).collect())
+                        }
+                        _ => None,
+                    })
+                })
                 .unwrap_or_else(|| state.text("threads-untitled"));
             ThreadRow {
                 // 行 id 由 Thread 自身派生：ThreadId 是 UUIDv7，跨会话稳定。
@@ -76,7 +115,7 @@ pub fn rows(state: &AppState) -> Vec<ThreadRow> {
                         .join(" · ")
                 },
                 status_key: status_key(thread.phase),
-                busy: thread.is_busy(),
+                busy: thread.phase == ThreadPhase::Running,
                 selected: selected == Some(thread.info.thread_id),
             }
         })
@@ -93,31 +132,22 @@ fn uuid_seed(thread_id: regia_protocol::ThreadId) -> u64 {
 
 /// Render workspace groups with the kit's sidebar components.
 pub fn render(
-    state: &AppState,
-    rows: &[ThreadRow],
+    state_and_tally: (&AppState, Hsla),
     on_new: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_select: impl Fn(regia_protocol::ThreadId, &ClickEvent, &mut Window, &mut App) + Clone + 'static,
     on_add: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    on_settings: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_workspace_new: impl Fn(regia_protocol::ids::WorkspaceId, &ClickEvent, &mut Window, &mut App) + Clone + 'static,
     on_toggle: impl Fn(regia_protocol::ids::WorkspaceId, &ClickEvent, &mut Window, &mut App) + Clone + 'static,
 ) -> impl IntoElement {
+    let (state, tally) = state_and_tally;
+    let rows = rows(state);
     let supported = state
         .hello
         .as_ref()
         .is_some_and(|hello| hello.capabilities.iter().any(|c| c == "workspaces"));
     let header = SidebarHeader::new()
-        .child(div().text_sm().font_semibold().child(state.text("threads-header")))
-        .when(supported, |this| {
-            this.child(
-                Button::new("workspace-add")
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::Plus)
-                    .accessibility_label(state.text("workspace-add"))
-                    .tooltip(state.text("workspace-add"))
-                    .on_click(on_add),
-            )
-        })
+        .child(div().text_sm().font_semibold().child(state.text("window-title")))
         .when(!supported, |this| {
             this.child(
                 Button::new("threads-new")
@@ -129,21 +159,45 @@ pub fn render(
                     .on_click(on_new),
             )
         });
+    let footer = SidebarFooter::new()
+        .when(supported, |this| {
+            this.child(
+                Button::new("workspace-add")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Plus)
+                    .label(state.text("workspace-add"))
+                    .on_click(on_add),
+            )
+        })
+        .child(
+            Button::new("open-settings")
+                .ghost()
+                .xsmall()
+                .icon(IconName::Settings)
+                .accessibility_label(state.text("settings-title"))
+                .tooltip(state.text("settings-title"))
+                .on_click(on_settings),
+        );
     let make_item = |row: &ThreadRow| {
         let select = on_select.clone();
         let thread_id = row.thread_id;
-        let details = format!("{} · {}", row.provider, state.text(row.status_key));
         SidebarMenuItem::new(row.title.clone())
+            .when(row.busy, |item| {
+                item.accessibility_label(format!("{}: {}", row.title, state.text("threads-status-running")))
+            })
             .active(row.selected)
             .on_click(move |event, window, cx| select(thread_id, event, window, cx))
-            .suffix(move |_, cx| {
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(details.clone())
+            .when(row.busy, |item| {
+                item.border_l_2().border_color(tally).icon(
+                    Icon::default()
+                        .data(crate::TALLY_DOT_SVG)
+                        .text_color(tally)
+                        .size(px(7.)),
+                )
             })
     };
-    let mut groups: Vec<SidebarGroup<SidebarMenu>> = Vec::new();
+    let mut groups: Vec<WorkspaceGroup> = Vec::new();
     if supported {
         for workspace in &state.workspaces {
             let id = workspace.workspace_id;
@@ -157,34 +211,45 @@ pub fn render(
             if !collapsed {
                 menu = menu.children(rows.iter().filter(|row| row.workspace_id == Some(id)).map(&make_item));
             }
-            groups.push(
-                SidebarGroup::new(workspace.name.clone())
-                    .suffix(move |_, _| {
-                        let toggle = toggle.clone();
-                        let new_thread = new_thread.clone();
-                        h_flex()
-                            .gap_1()
-                            .child(
-                                Button::new(("workspace-toggle", seed))
-                                    .ghost()
-                                    .xsmall()
-                                    .label(if collapsed { "▸" } else { "▾" })
-                                    .accessibility_label(toggle_label.clone())
-                                    .tooltip(toggle_label.clone())
-                                    .on_click(move |event, window, cx| toggle(id, event, window, cx)),
-                            )
-                            .child(
-                                Button::new(("workspace-new-thread", seed))
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::Plus)
-                                    .accessibility_label(new_label.clone())
-                                    .tooltip(new_label.clone())
-                                    .on_click(move |event, window, cx| new_thread(id, event, window, cx)),
-                            )
-                    })
-                    .child(menu),
-            );
+            groups.push(WorkspaceGroup {
+                path: Some(workspace.path.clone().into()),
+                group: SidebarGroup::new(
+                    std::path::Path::new(&workspace.path)
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or(&workspace.name)
+                        .to_owned(),
+                )
+                .suffix(move |_, _| {
+                    let toggle = toggle.clone();
+                    let new_thread = new_thread.clone();
+                    h_flex()
+                        .gap_1()
+                        .child(
+                            Button::new(("workspace-toggle", seed))
+                                .ghost()
+                                .xsmall()
+                                .icon(if collapsed {
+                                    IconName::ChevronRight
+                                } else {
+                                    IconName::ChevronDown
+                                })
+                                .accessibility_label(toggle_label.clone())
+                                .tooltip(toggle_label.clone())
+                                .on_click(move |event, window, cx| toggle(id, event, window, cx)),
+                        )
+                        .child(
+                            Button::new(("workspace-new-thread", seed))
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Plus)
+                                .accessibility_label(new_label.clone())
+                                .tooltip(new_label.clone())
+                                .on_click(move |event, window, cx| new_thread(id, event, window, cx)),
+                        )
+                })
+                .child(menu),
+            });
         }
         let unassigned: Vec<_> = rows
             .iter()
@@ -196,22 +261,25 @@ pub fn render(
             })
             .collect();
         if !unassigned.is_empty() {
-            groups.push(
-                SidebarGroup::new(state.text("workspace-unassigned"))
+            groups.push(WorkspaceGroup {
+                path: None,
+                group: SidebarGroup::new(state.text("workspace-unassigned"))
                     .child(SidebarMenu::new().children(unassigned.into_iter().map(&make_item))),
-            );
+            });
         }
     } else if !rows.is_empty() {
-        groups.push(
-            SidebarGroup::new(state.text("threads-header"))
+        groups.push(WorkspaceGroup {
+            path: None,
+            group: SidebarGroup::new(state.text("threads-header"))
                 .child(SidebarMenu::new().children(rows.iter().map(&make_item))),
-        );
+        });
     }
     if groups.is_empty() {
-        groups.push(
-            SidebarGroup::new(state.text("threads-header"))
+        groups.push(WorkspaceGroup {
+            path: None,
+            group: SidebarGroup::new(state.text("threads-header"))
                 .child(SidebarMenu::new().child(SidebarMenuItem::new(state.text("threads-empty")).disable(true))),
-        );
+        });
     }
     div().id("threads-list").test_support().size_full().child(
         Sidebar::new("workspace-sidebar")
@@ -219,6 +287,7 @@ pub fn render(
             .w_full()
             .h_full()
             .header(header)
+            .footer(footer)
             .children(groups),
     )
 }

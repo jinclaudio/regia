@@ -79,6 +79,10 @@ pub enum ChatRow {
     User {
         text: String,
     },
+    Footer {
+        text: String,
+        assistant_id: RowId,
+    },
     Assistant {
         state: Entity<TextViewState>,
         /// 已经推送给 `TextViewState` 的源文本字节数。
@@ -144,6 +148,7 @@ fn row_start(row: &ChatRow) -> usize {
 fn row_key(row: &ChatRow) -> u64 {
     match row {
         ChatRow::Assistant { key, .. } => *key,
+        ChatRow::Footer { .. } => u64::MAX,
         _ => 0,
     }
 }
@@ -205,6 +210,9 @@ impl ChatRows {
         let Some(entry) = thread.row_at(index) else {
             return false;
         };
+        if matches!(entry.kind, RowKind::Usage { .. } | RowKind::TurnEnd { .. }) {
+            return false;
+        }
         if matches!(entry.kind, RowKind::AssistantText { .. }) {
             return self.sync_assistant(entry.id, thread, cx);
         }
@@ -363,7 +371,32 @@ impl ChatRows {
             .map(|(id, row)| ((*id, row_key(row)), row.clone()))
             .collect();
 
+        let mut turn_footers = std::collections::HashMap::new();
         for entry in thread.rows() {
+            let Some(turn_id) = entry.turn_id else { continue };
+            let footer = turn_footers.entry(turn_id).or_insert((None, None, None));
+            match &entry.kind {
+                RowKind::AssistantText { .. } => footer.0 = Some(entry.id),
+                RowKind::Usage {
+                    output_tokens,
+                    cost_usd,
+                    ..
+                } => footer.1 = Some((*output_tokens, *cost_usd)),
+                RowKind::TurnEnd { .. } => footer.2 = Some(entry.id),
+                _ => {}
+            }
+        }
+        for entry in thread.rows() {
+            if matches!(
+                entry.kind,
+                RowKind::Usage { .. }
+                    | RowKind::TurnEnd {
+                        outcome: TurnOutcome::Completed,
+                        ..
+                    }
+            ) {
+                continue;
+            }
             if let Some(blocks) = thread.message_blocks(entry.id) {
                 let active = blocks.active();
                 for block in blocks
@@ -383,6 +416,21 @@ impl ChatRows {
                         dirty.push(index);
                     }
                     rows.push((entry.id, row));
+                }
+                if let Some((Some(last), usage, Some(footer_id))) = entry.turn_id.and_then(|id| turn_footers.get(&id))
+                    && *last == entry.id
+                {
+                    let text = usage
+                        .map(|(output, cost)| usage_text(state, None, output, cost))
+                        .unwrap_or_default();
+                    rows.push((
+                        *footer_id,
+                        ChatRow::Footer {
+                            text,
+                            assistant_id: entry.id,
+                        },
+                    ));
+                    dirty.push(rows.len() - 1);
                 }
                 continue;
             }
@@ -633,7 +681,11 @@ impl ChatRows {
                 tone: Tone::Muted,
             },
             RowKind::TurnEnd { outcome, reason } => ChatRow::Note {
-                text: turn_end_text(state, *outcome, reason.as_deref()),
+                text: if *outcome == TurnOutcome::Completed {
+                    String::new()
+                } else {
+                    turn_end_text(state, *outcome, reason.as_deref())
+                },
                 tone: match outcome {
                     TurnOutcome::Completed => Tone::Success,
                     TurnOutcome::Cancelled | TurnOutcome::Interrupted => Tone::Warning,
@@ -693,7 +745,7 @@ fn usage_text(state: &AppState, input: Option<u64>, output: Option<u64>, cost: O
         &[
             ("input", input.map(|value| value.to_string()).unwrap_or_default()),
             ("output", output.map(|value| value.to_string()).unwrap_or_default()),
-            ("cost", cost.map(|cost| format!("${cost:.4}")).unwrap_or_default()),
+            ("cost", cost.map(|cost| format!("${cost:.2}")).unwrap_or_default()),
         ],
     )
 }
@@ -786,6 +838,7 @@ pub fn render(chat: Entity<ChatRows>, state: &AppState, app: WeakEntity<AppView>
                     };
                     render_row(index, id, row, rows.clone(), app.clone(), cx)
                 })
+                .with_row_style(StyleRefinement::default().pb(px(0.)))
                 .with_jump_button_label(state.text("chat-jump-latest"))
                 .into_any_element(),
             )
@@ -804,7 +857,18 @@ fn render_row(
     let labels = chat.read(cx).labels().clone();
     let theme = cx.theme();
     let app_for_prepaint = app.clone();
-    let mut container = v_flex().w_full().min_w_0().gap_2().px_1();
+    let mut container = v_flex().w_full().max_w(px(760.)).mx_auto().min_w_0().gap_2().px_1();
+    if index > 0 {
+        let follows_user = chat
+            .read(cx)
+            .row(index - 1)
+            .is_some_and(|(_, row)| matches!(row, ChatRow::User { .. }));
+        container = if matches!(row, ChatRow::User { .. }) || follows_user {
+            container.pt(px(24.))
+        } else {
+            container.pt(px(8.))
+        };
+    }
     let text_start = row_start(&row);
     let key = row_key(&row);
     let block_end = match &row {
@@ -853,25 +917,29 @@ fn render_row(
                     .child(plain_lines(text)),
             ),
         ),
-        ChatRow::Assistant { state, start, .. } => {
+        ChatRow::Assistant { state, .. } => container.child(TextView::new(&state).selectable(true).stream_fade(true)),
+        ChatRow::Footer { text, assistant_id } => {
             let app = app.clone();
-            container
-                .child(TextView::new(&state).selectable(true).stream_fade(true))
-                .when(start == 0, |this| {
-                    this.child(
-                        h_flex().w_full().justify_start().child(
-                            Button::new(("copy-assistant", id.0))
-                                .ghost()
-                                .xsmall()
-                                .label(labels.copy_message.clone())
-                                .on_click(move |_, _, cx| {
-                                    if let Some(view) = app.upgrade() {
-                                        view.update(cx, |view, cx| view.copy_assistant_message(id, cx));
-                                    }
-                                }),
-                        ),
-                    )
-                })
+            container.child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_2()
+                    .child(div().text_size(px(12.)).text_color(theme.muted_foreground).child(text))
+                    .child(
+                        Button::new(("copy-assistant", assistant_id.0))
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Copy)
+                            .accessibility_label(labels.copy_message.clone())
+                            .tooltip(labels.copy_message.clone())
+                            .on_click(move |_, _, cx| {
+                                if let Some(view) = app.upgrade() {
+                                    view.update(cx, |view, cx| view.copy_assistant_message(assistant_id, cx));
+                                }
+                            }),
+                    ),
+            )
         }
         ChatRow::Reasoning { state, expanded, .. } => {
             let toggle = {
@@ -1127,7 +1195,9 @@ fn render_row(
                 Tone::Warning => theme.warning,
                 Tone::Danger => theme.danger,
             };
-            container.child(div().w_full().text_xs().text_color(color).child(text))
+            container.when(!text.is_empty(), |this| {
+                this.child(div().w_full().text_xs().text_color(color).child(text))
+            })
         }
     };
 
@@ -1334,6 +1404,96 @@ mod tests {
         state
     }
 
+    #[gpui_kit::test]
+    fn completed_turn_has_one_footer_after_all_assistant_blocks(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::AppContext as _;
+        use regia_protocol::event::{Event, EventPayload};
+        use regia_protocol::methods::{ThreadInfo, ThreadStatus};
+        use regia_protocol::{EventEnvelope, ThreadId, TurnId};
+
+        cx.update(gpui_kit::init);
+        let rows = cx.new(super::ChatRows::new);
+        let mut state = state();
+        let thread_id = ThreadId::new();
+        let turn_id = TurnId::new();
+        state.apply_ui_event(crate::state::UiEvent::Threads(vec![ThreadInfo {
+            workspace_id: None,
+            model: None,
+            effort: None,
+            thread_id,
+            provider: "fake".into(),
+            cwd: "/tmp".into(),
+            title: None,
+            status: ThreadStatus::Idle,
+            active_turn: None,
+            created_ms: 0,
+            last_activity_ms: 0,
+            last_thread_seq: 0,
+        }]));
+        let payloads = [
+            EventPayload::UserMessage {
+                text: "question".into(),
+            },
+            EventPayload::TextDelta {
+                text: "paragraph\n\n".repeat(400),
+            },
+            EventPayload::Usage {
+                input_tokens: Some(4),
+                output_tokens: Some(232),
+                cost_usd: Some(0.2528),
+            },
+            EventPayload::TurnEnd {
+                outcome: TurnOutcome::Completed,
+                reason: None,
+            },
+        ];
+        for (index, payload) in payloads.into_iter().enumerate() {
+            let seq = index as u64 + 1;
+            state.apply_notification(crate::backend::Notification::Event(Box::new(EventEnvelope {
+                host_seq: seq,
+                thread_id,
+                thread_seq: seq,
+                turn_id: Some(turn_id),
+                ts_ms: 0,
+                event: Event::from(payload),
+            })));
+        }
+        cx.update(|cx| {
+            rows.update(cx, |rows, cx| {
+                rows.sync(&state, cx);
+            })
+        });
+        cx.read(|cx| {
+            let rows = rows.read(cx);
+            let footers: Vec<_> = rows
+                .rows
+                .iter()
+                .enumerate()
+                .filter_map(|(index, (_, row))| match row {
+                    super::ChatRow::Footer { text, .. } => Some((index, text)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(footers.len(), 1);
+            assert_eq!(footers[0].0 + 1, rows.rows.len());
+            assert!(footers[0].1.contains("232"));
+            assert!(footers[0].1.contains("$0.25"));
+            assert!(
+                rows.rows
+                    .iter()
+                    .filter(|(_, row)| matches!(row, super::ChatRow::Assistant { .. }))
+                    .count()
+                    > 1
+            );
+            assert!(
+                !rows
+                    .rows
+                    .iter()
+                    .any(|(_, row)| matches!(row, super::ChatRow::Note { .. }))
+            );
+        });
+    }
+
     #[test]
     fn json_is_pretty_printed() {
         let text = format_json(&json!({"command": "ls"}));
@@ -1344,9 +1504,8 @@ mod tests {
     #[test]
     fn usage_line_is_localized() {
         let text = usage_text(&state(), Some(10), Some(20), Some(0.5));
-        assert!(text.contains("10"), "{text}");
         assert!(text.contains("20"), "{text}");
-        assert!(text.contains("0.5000"), "{text}");
+        assert!(text.contains("0.50"), "{text}");
     }
 
     #[test]

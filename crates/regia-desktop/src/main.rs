@@ -12,7 +12,7 @@
 use std::sync::Arc;
 
 use gpui_kit::AppContext as _;
-use gpui_kit::component::{ActiveTheme as _, Theme, ThemeRegistry};
+use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode, ThemeRegistry};
 
 use regia_desktop::backend::{Backend, MockBackend, RealBackend};
 use regia_desktop::cli::Startup;
@@ -79,6 +79,14 @@ fn main() {
             cx.new(|cx| AppView::with_backend(backend, DriverMode::Threaded, window, cx))
         })
         .expect(MAIN_WINDOW);
+
+        // An explicit override is useful for reviewing both themes without
+        // changing the user's desktop appearance.
+        match std::env::var("REGIA_THEME_MODE").as_deref() {
+            Ok("light") => Theme::change(ThemeMode::Light, None, cx),
+            Ok("dark") => Theme::change(ThemeMode::Dark, None, cx),
+            _ => {}
+        }
 
         // 启动语言在窗口创建后应用：标题栏与输入框占位文案由视图统一切换。
         if let Some(language) = language

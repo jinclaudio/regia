@@ -71,33 +71,15 @@ pub fn render(state: &AppState, chat: &Entity<ChatRows>, cx: &App) -> impl IntoE
     let theme = cx.theme();
     let line = StatusLine::derive(state, state.view.latency().p95());
     let _ = chat;
-    StatusBar::new()
-        .left(
-            h_flex()
-                .items_center()
-                .gap_2()
-                .child(
-                    div()
-                        .text_color(connection_color(state, theme))
-                        .child(state.text(line.connection_key)),
-                )
-                .child(div().child(state.text(line.turn_key))),
-        )
-        .when_some(
-            Some(line.provider).filter(|provider| !provider.is_empty()),
-            |this, provider| this.left(div().child(state.text_with("status-provider", &[("provider", provider)]))),
-        )
-        .when_some(line.model, |this, model| {
-            this.left(div().child(state.text_with("status-model", &[("model", model)])))
-        })
-        .when_some(line.effort, |this, effort| {
-            this.left(div().child(state.text_with("status-effort", &[("effort", effort)])))
-        })
-        .when_some(line.workspace, |this, workspace| {
-            this.left(div().child(state.text_with("status-workspace", &[("workspace", workspace)])))
-        })
-        .left(div().child(state.text_with("status-cwd", &[("cwd", line.cwd)])))
-        .when_some(line.cursor, |this, cursor| {
-            this.right(div().child(state.text_with("status-cursor", &[("seq", cursor.to_string())])))
-        })
+    StatusBar::new().left(
+        h_flex()
+            .items_center()
+            .gap_2()
+            .child(div().size(px(6.)).rounded_full().bg(connection_color(state, theme)))
+            .child(
+                div()
+                    .text_color(theme.muted_foreground)
+                    .child(state.text(line.connection_key)),
+            ),
+    )
 }

@@ -108,7 +108,7 @@ impl Composer {
             .flex_1()
             .min_w_0()
             .text_color(theme.foreground)
-            .child(Textarea::new(&self.input).bordered(true))
+            .child(Textarea::new(&self.input).bordered(false))
     }
 }
 
