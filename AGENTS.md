@@ -15,6 +15,9 @@
 
 ## GPUI / 桌面端
 写 `regia-desktop` 前先读 `.agents/skills/gpui-kit`（Coding Guides 的 "Rules for coding agents"）与 `.refs/gpui-kit/examples`。见 openspec/changes/s0-local-foundation/design.md D8。
+- **UI 必须使用 gpui-kit 组件**（`gpui_kit::component`）：按钮、输入、列表、侧栏（Sidebar）、选择器（Select/Dropdown）、对话框（Dialog/Sheet）、菜单、标签页、提示、滚动等一律用 kit 现成组件。只有 kit 确实没有对应组件时才自行实现，并在代码注释与 PR/报告中写明“kit 无此组件”的依据（查过的 skill 文档或 examples）。
+- `div()` 只用于纯布局容器与文本；不要用 `div` + 事件手搓 kit 已有的交互控件。
+- 审查时把“可用 kit 组件却手写”视为需修复的问题。
 
 ## 通用约束
 - 规格在 `openspec/changes/<节点>/`；除非任务说明允许，不要修改 openspec/ 与 PRODUCT.md。
