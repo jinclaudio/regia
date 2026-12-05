@@ -22,16 +22,24 @@ use crate::model::{ApplyOutcome, RowChange, RowId, ThreadView, ViewModel};
 #[derive(Debug, Clone, PartialEq)]
 pub enum UiCommand {
     RefreshThreads,
+    RefreshWorkspaces,
+    CreateWorkspace {
+        path: String,
+    },
     CreateThread {
         command_id: CommandId,
         provider: String,
         cwd: String,
         title: Option<String>,
+        model: Option<String>,
+        effort: Option<String>,
     },
     SendMessage {
         command_id: CommandId,
         thread_id: ThreadId,
         text: String,
+        model: Option<String>,
+        effort: Option<String>,
     },
     CancelTurn {
         command_id: CommandId,
@@ -82,6 +90,7 @@ pub enum UiEvent {
     ThreadCreated(regia_protocol::methods::ThreadInfo),
     ThreadRefreshed(regia_protocol::methods::ThreadInfo),
     Providers(Vec<ProviderInfo>),
+    Workspaces(Vec<regia_protocol::methods::WorkspaceInfo>),
     ThreadSent {
         command_id: CommandId,
         thread_id: ThreadId,
@@ -208,6 +217,11 @@ pub struct AppState {
     pub i18n: I18n,
     pub hello: Option<HelloResult>,
     pub providers: Vec<ProviderInfo>,
+    pub workspaces: Vec<regia_protocol::methods::WorkspaceInfo>,
+    pub collapsed_workspaces: HashSet<regia_protocol::ids::WorkspaceId>,
+    pub draft_model: Option<String>,
+    pub draft_effort: Option<String>,
+    pub agent_options: HashMap<ThreadId, (Option<String>, Option<String>)>,
     /// 上一次动作的错误，设置页与状态栏显示。
     pub last_error: Option<ProtocolError>,
     /// 新会话使用的 Provider 与目录。
@@ -246,6 +260,11 @@ impl AppState {
             i18n: I18n::default(),
             hello: None,
             providers: Vec::new(),
+            workspaces: Vec::new(),
+            collapsed_workspaces: HashSet::new(),
+            draft_model: None,
+            draft_effort: None,
+            agent_options: HashMap::new(),
             last_error: None,
             draft_provider: "claude_code".into(),
             draft_cwd: cwd,
@@ -285,6 +304,12 @@ impl AppState {
 
     pub fn text_with(&self, key: &str, args: &[(&str, String)]) -> String {
         self.i18n.text_with(key, args)
+    }
+
+    /// Drop samples from a view that is no longer selected so later paints cannot inflate latency.
+    pub fn discard_pending_renders(&mut self) {
+        self.invisible_samples += self.pending_renders.len();
+        self.pending_renders.clear();
     }
 
     pub fn selected_thread(&self) -> Option<&ThreadView> {
@@ -503,11 +528,13 @@ impl AppState {
                             ) => end.saturating_sub(text.len()),
                             _ => 0,
                         };
-                        self.track_pending_render(change.row_id, received, text_end, text_start);
-                        if text_end.is_some()
-                            && let Some(pending) = self.pending_renders.last_mut()
-                        {
-                            pending.text_seq = Some(envelope.thread_seq);
+                        if self.view.selected() == Some(envelope.thread_id) {
+                            self.track_pending_render(change.row_id, received, text_end, text_start);
+                            if text_end.is_some()
+                                && let Some(pending) = self.pending_renders.last_mut()
+                            {
+                                pending.text_seq = Some(envelope.thread_seq);
+                            }
                         }
                         if matches!(
                             envelope.event.payload,
@@ -519,14 +546,16 @@ impl AppState {
                     }
                     // 状态型事件没有行；重复与结束后的事件都不需要渲染新的行。
                     ApplyOutcome::Applied { change: None } => {
-                        if matches!(
-                            envelope.event.payload,
-                            regia_protocol::event::EventPayload::TextDelta { .. }
-                                | regia_protocol::event::EventPayload::Reasoning { .. }
-                        ) && let Some((id, start, end)) = self
-                            .view
-                            .thread(envelope.thread_id)
-                            .and_then(|thread| thread.text_event_range(envelope.thread_seq))
+                        if self.view.selected() == Some(envelope.thread_id)
+                            && matches!(
+                                envelope.event.payload,
+                                regia_protocol::event::EventPayload::TextDelta { .. }
+                                    | regia_protocol::event::EventPayload::Reasoning { .. }
+                            )
+                            && let Some((id, start, end)) = self
+                                .view
+                                .thread(envelope.thread_id)
+                                .and_then(|thread| thread.text_event_range(envelope.thread_seq))
                         {
                             self.track_pending_render(id, received, Some(end), start);
                             if let Some(pending) = self.pending_renders.last_mut() {
@@ -579,6 +608,14 @@ impl AppState {
                             self.retry_history_after_inflight.insert(thread_id);
                         }
                     }
+                }
+                if !first
+                    && self
+                        .hello
+                        .as_ref()
+                        .is_some_and(|hello| hello.capabilities.iter().any(|c| c == "workspaces"))
+                {
+                    let _ = self.commands.send(UiCommand::RefreshWorkspaces);
                 }
                 if !first || !self.threads_loaded {
                     let _ = self.commands.send(UiCommand::RefreshThreads);
@@ -936,6 +973,11 @@ impl AppState {
             }
             UiEvent::Threads(threads) => {
                 self.threads_loaded = true;
+                for thread in &threads {
+                    self.agent_options
+                        .entry(thread.thread_id)
+                        .or_insert_with(|| (thread.model.clone(), thread.effort.clone()));
+                }
                 self.view.set_threads(threads);
                 if let Some(thread_id) = self.view.selected() {
                     // A previous initial history read may have failed while offline.
@@ -948,6 +990,11 @@ impl AppState {
             }
             UiEvent::ThreadCreated(info) => {
                 self.last_error = None;
+                if self.view.selected() != Some(info.thread_id) {
+                    self.discard_pending_renders();
+                }
+                self.agent_options
+                    .insert(info.thread_id, (info.model.clone(), info.effort.clone()));
                 self.view.upsert_thread(info.clone());
                 self.view.select(Some(info.thread_id));
                 self.request_history(info.thread_id, false);
@@ -957,10 +1004,19 @@ impl AppState {
                 self.view.upsert_thread(info);
                 true
             }
+            UiEvent::Workspaces(workspaces) => {
+                self.workspaces = workspaces;
+                true
+            }
             UiEvent::Providers(providers) => {
                 self.providers_loaded = true;
                 self.providers = providers;
-                if let Some(provider) = crate::backend::first_available_provider(&self.providers) {
+                if !self
+                    .providers
+                    .iter()
+                    .any(|provider| provider.id == self.draft_provider && provider.available)
+                    && let Some(provider) = crate::backend::first_available_provider(&self.providers)
+                {
                     self.draft_provider = provider.id.clone();
                 }
                 true
@@ -1166,7 +1222,13 @@ pub async fn run_driver(
             let _ = startup_events.send(event);
         };
         match startup_backend.hello(crate::backend::default_hello_params()).await {
-            Ok(hello) => send(UiEvent::Handshake(hello)),
+            Ok(hello) => {
+                let supports_workspaces = hello.capabilities.iter().any(|capability| capability == "workspaces");
+                send(UiEvent::Handshake(hello));
+                if supports_workspaces {
+                    refresh_workspaces(&startup_backend, &send).await;
+                }
+            }
             Err(error) => send(UiEvent::ActionFailed { hint: "hello", error }),
         }
         refresh_threads(&startup_backend, &send).await;
@@ -1214,6 +1276,16 @@ pub async fn run_driver(
     startup.abort();
 }
 
+async fn refresh_workspaces(backend: &Arc<dyn Backend>, send: &impl Fn(UiEvent)) {
+    match backend.list_workspaces().await {
+        Ok(result) => send(UiEvent::Workspaces(result.workspaces)),
+        Err(error) => send(UiEvent::ActionFailed {
+            hint: "refresh_workspaces",
+            error,
+        }),
+    }
+}
+
 async fn refresh_threads(back: &Arc<dyn Backend>, send: &impl Fn(UiEvent)) {
     match back.list_threads().await {
         Ok(list) => send(UiEvent::Threads(list.threads)),
@@ -1236,6 +1308,19 @@ async fn refresh_providers(backend: &Arc<dyn Backend>, send: &impl Fn(UiEvent)) 
 
 async fn handle_command(backend: &Arc<dyn Backend>, command: UiCommand, send: &impl Fn(UiEvent)) {
     match command {
+        UiCommand::RefreshWorkspaces => refresh_workspaces(backend, send).await,
+        UiCommand::CreateWorkspace { path } => {
+            match backend
+                .create_workspace(regia_protocol::methods::WorkspaceCreateParams { path, name: None })
+                .await
+            {
+                Ok(_) => refresh_workspaces(backend, send).await,
+                Err(error) => send(UiEvent::ActionFailed {
+                    hint: "create_workspace",
+                    error,
+                }),
+            }
+        }
         UiCommand::RefreshThreads => refresh_threads(backend, send).await,
         UiCommand::RefreshProviders => refresh_providers(backend, send).await,
         UiCommand::CreateThread {
@@ -1243,14 +1328,20 @@ async fn handle_command(backend: &Arc<dyn Backend>, command: UiCommand, send: &i
             provider,
             cwd,
             title,
+            model,
+            effort,
         } => {
             let command = UiCommand::CreateThread {
                 command_id,
                 provider: provider.clone(),
                 cwd: cwd.clone(),
                 title: title.clone(),
+                model: model.clone(),
+                effort: effort.clone(),
             };
             let params = ThreadCreateParams {
+                model,
+                effort,
                 command_id,
                 provider,
                 cwd,
@@ -1269,13 +1360,19 @@ async fn handle_command(backend: &Arc<dyn Backend>, command: UiCommand, send: &i
             command_id,
             thread_id,
             text,
+            model,
+            effort,
         } => {
             let command = UiCommand::SendMessage {
                 command_id,
                 thread_id,
                 text: text.clone(),
+                model: model.clone(),
+                effort: effort.clone(),
             };
             let params = ThreadSendParams {
+                model,
+                effort,
                 command_id,
                 thread_id,
                 text,
@@ -1504,6 +1601,8 @@ mod tests {
             provider: "fake".into(),
             cwd: "/tmp".into(),
             title: None,
+            model: None,
+            effort: None,
         };
         let first = create();
         assert!(state.dispatch_command(first.clone()));
@@ -1603,6 +1702,8 @@ mod tests {
                 provider: "fake".into(),
                 cwd: "/tmp".into(),
                 title: None,
+                model: None,
+                effort: None,
             },
             UiCommand::CancelTurn {
                 command_id: CommandId::new(),
@@ -1629,6 +1730,8 @@ mod tests {
                     provider: "fake".into(),
                     cwd: "/tmp".into(),
                     title: None,
+                    model: None,
+                    effort: None,
                 }));
             }
             assert_eq!(state.retry_command().unwrap(), command);
@@ -1801,6 +1904,9 @@ mod tests {
 
     fn info(thread_id: ThreadId, provider: &str) -> ThreadInfo {
         ThreadInfo {
+            workspace_id: None,
+            model: None,
+            effort: None,
             thread_id,
             provider: provider.into(),
             cwd: "/tmp/project".into(),
@@ -2253,6 +2359,53 @@ mod tests {
     }
 
     #[test]
+    fn workspace_state_tracks_thread_association() {
+        let backend = Arc::new(MockBackend::spawn(MockOptions::instant(MockScript::TextOnly)));
+        let (mut state, _) = AppState::new(backend);
+        let workspace_id = regia_protocol::ids::WorkspaceId::new();
+        let thread_id = ThreadId::new();
+        let mut thread = info(thread_id, "claude_code");
+        thread.workspace_id = Some(workspace_id);
+        state.apply_ui_event(UiEvent::Threads(vec![thread]));
+        state.apply_ui_event(UiEvent::Workspaces(vec![regia_protocol::methods::WorkspaceInfo {
+            workspace_id,
+            name: "Project".into(),
+            path: "/project".into(),
+            created_ms: 1,
+        }]));
+        assert_eq!(state.selected_thread().unwrap().info.workspace_id, Some(workspace_id));
+        assert_eq!(state.workspaces[0].name, "Project");
+    }
+
+    #[test]
+    fn background_thread_events_do_not_create_render_samples() {
+        let backend = Arc::new(MockBackend::spawn(MockOptions::instant(MockScript::TextOnly)));
+        let (mut state, _) = AppState::new(backend);
+        let selected = ThreadId::new();
+        let background = ThreadId::new();
+        state.apply_ui_event(UiEvent::Threads(vec![
+            info(selected, "claude_code"),
+            info(background, "claude_code"),
+        ]));
+        let background = if state.view.selected() == Some(background) {
+            selected
+        } else {
+            background
+        };
+        state.apply_notification(Notification::Event(Box::new(envelope(
+            1,
+            background,
+            1,
+            Some(TurnId::new()),
+            EventPayload::UserMessage {
+                text: "background".into(),
+            },
+        ))));
+        assert!(state.pending_renders.is_empty());
+        assert_eq!(state.view.thread(background).unwrap().rows().len(), 1);
+    }
+
+    #[test]
     fn pending_renders_never_grow_past_the_limit() {
         let backend = Arc::new(MockBackend::spawn(MockOptions::instant(MockScript::TextOnly)));
         let (mut state, _rx) = AppState::new(backend);
@@ -2431,6 +2584,7 @@ mod tests {
     #[test]
     fn provider_rows_show_version() {
         let providers = vec![ProviderInfo {
+            models: Vec::new(),
             id: "claude_code".into(),
             available: true,
             version: Some("2.1.335".into()),
@@ -2469,6 +2623,8 @@ mod tests {
         runtime.block_on(async {
             let created = backend
                 .create_thread(ThreadCreateParams {
+                    model: None,
+                    effort: None,
                     command_id: CommandId::new(),
                     provider: "claude_code".into(),
                     cwd: "/tmp".into(),
@@ -2497,6 +2653,8 @@ mod tests {
             }));
             let thread = backend
                 .create_thread(ThreadCreateParams {
+                    model: None,
+                    effort: None,
                     command_id: CommandId::new(),
                     provider: "codex".into(),
                     cwd: "/tmp".into(),
@@ -2518,6 +2676,8 @@ mod tests {
             }
             let turn = backend
                 .send(ThreadSendParams {
+                    model: None,
+                    effort: None,
                     command_id: CommandId::new(),
                     thread_id: thread.thread_id,
                     text: "hello".into(),

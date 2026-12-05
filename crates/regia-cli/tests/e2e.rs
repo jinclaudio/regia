@@ -51,6 +51,24 @@ async fn fake_provider_conversation_and_tail() {
             }
         }
     });
+    let workspace = cli(
+        &socket,
+        &["workspace", "new", dir.path().to_str().unwrap(), "--name", "Example"],
+    )
+    .await;
+    assert_eq!(workspace["name"], "Example");
+    let listed = cli(&socket, &["workspace", "list"]).await;
+    assert_eq!(listed["workspaces"].as_array().unwrap().len(), 1);
+    let from_workspace = cli(
+        &socket,
+        &["thread", "new", "--provider", "fake", "--workspace", "Example"],
+    )
+    .await;
+    assert_eq!(from_workspace["thread"]["workspace_id"], workspace["workspace_id"]);
+    assert_eq!(
+        from_workspace["thread"]["cwd"],
+        std::fs::canonicalize(dir.path()).unwrap().to_str().unwrap()
+    );
     let created = cli(
         &socket,
         &[

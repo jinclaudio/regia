@@ -54,6 +54,9 @@ fn open(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<AppView>) {
 
 fn thread_info(thread_id: ThreadId, title: &str) -> ThreadInfo {
     ThreadInfo {
+        workspace_id: None,
+        model: None,
+        effort: None,
         thread_id,
         provider: "claude_code".into(),
         cwd: "/tmp/project".into(),
@@ -500,6 +503,7 @@ fn handshake_and_provider_list_reach_the_status_bar(cx: &mut TestAppContext) {
                 capabilities: vec![],
             })));
             assert!(view.push_event(UiEvent::Providers(vec![ProviderInfo {
+                models: Vec::new(),
                 id: "claude_code".into(),
                 available: true,
                 version: Some("2.1.335".into()),
@@ -985,4 +989,41 @@ fn old_daemon_cancel_error_banner_explains_restart(cx: &mut TestAppContext) {
     pump(cx);
     let chinese = cx.update(|cx| view.read(cx).state().error_text().unwrap());
     assert!(chinese.contains("重启") && chinese.contains("升级"), "{chinese}");
+}
+
+#[gpui_kit::test]
+fn workspace_controls_appear_only_when_negotiated(cx: &mut TestAppContext) {
+    let (handle, view) = open(cx);
+    let workspace_id = regia_protocol::ids::WorkspaceId::new();
+    let mut thread = thread_info(ThreadId::new(), "Workspace thread");
+    thread.workspace_id = Some(workspace_id);
+    cx.update(|cx| {
+        view.update(cx, |view, _| {
+            view.push_event(UiEvent::Handshake(HelloResult {
+                protocol: ProtocolVersion::CURRENT,
+                daemon_version: "test".into(),
+                host_id: HostId::new(),
+                capabilities: vec!["workspaces".into()],
+            }));
+            view.push_event(UiEvent::Workspaces(vec![regia_protocol::methods::WorkspaceInfo {
+                workspace_id,
+                name: "Project".into(),
+                path: "/tmp/project".into(),
+                created_ms: 0,
+            }]));
+            view.push_event(UiEvent::Threads(vec![thread]));
+        })
+    });
+    pump(cx);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("workspace-add").is_some());
+        assert!(window.try_find("threads-new").is_none());
+        window.click("workspace-add", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("workspace-create").is_some());
+        assert!(window.try_find("workspace-cancel").is_some());
+        window.click("workspace-cancel", cx);
+    })
+    .unwrap();
 }

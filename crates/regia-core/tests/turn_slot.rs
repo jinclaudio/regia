@@ -38,6 +38,8 @@ async fn exercise(adapter: Arc<dyn ProviderAdapter>, dir: &std::path::Path, prov
     }
     let before = core.store().execute(|s| s.events_after(0, 1000)).await.unwrap();
     let params = ThreadSendParams {
+        model: None,
+        effort: None,
         command_id: CommandId::new(),
         thread_id: thread.thread_id,
         text: "next".into(),
@@ -151,6 +153,8 @@ async fn codex_start_rejection_is_persisted_without_a_turn() {
         .unwrap();
     let thread = core.create_thread("codex", dir.path().to_owned(), None).await.unwrap();
     let params = ThreadSendParams {
+        model: None,
+        effort: None,
         command_id: CommandId::new(),
         thread_id: thread.thread_id,
         text: "reject".into(),
@@ -207,6 +211,8 @@ async fn scripted_codex_overflow_fails_only_the_flooding_thread() {
     let thread = core.create_thread("codex", dir.path().to_owned(), None).await.unwrap();
     let other = core.create_thread("codex", dir.path().to_owned(), None).await.unwrap();
     let params = ThreadSendParams {
+        model: None,
+        effort: None,
         command_id: CommandId::new(),
         thread_id: thread.thread_id,
         text: "flood".into(),
@@ -233,6 +239,8 @@ async fn scripted_codex_overflow_fails_only_the_flooding_thread() {
         .unwrap()
         .unwrap();
     let retry = ThreadSendParams {
+        model: None,
+        effort: None,
         command_id: CommandId::new(),
         thread_id: thread.thread_id,
         text: "normal".into(),

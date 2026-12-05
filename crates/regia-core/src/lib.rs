@@ -211,6 +211,9 @@ fn provider_rejected_send(error: &ProviderError) -> bool {
 }
 
 struct ManagedSession {
+    provider: String,
+    model: Option<String>,
+    effort: Option<String>,
     session: Arc<Session>,
     task: tokio::task::JoinHandle<()>,
     shutting_down: Arc<std::sync::atomic::AtomicBool>,
@@ -341,7 +344,7 @@ impl Core {
     }
 
     pub async fn create_thread(&self, provider: &str, cwd: PathBuf, title: Option<String>) -> Result<ThreadInfo> {
-        self.create_thread_inner(provider, cwd, title, None).await
+        self.create_thread_inner(provider, cwd, title, None, (None, None)).await
     }
 
     async fn create_thread_inner(
@@ -350,6 +353,7 @@ impl Core {
         cwd: PathBuf,
         title: Option<String>,
         command: Option<(String, ThreadId)>,
+        options: (Option<String>, Option<String>),
     ) -> Result<ThreadInfo> {
         let _setup = self.setup.read().await;
         if self.stopping.load(std::sync::atomic::Ordering::Acquire) {
@@ -367,6 +371,8 @@ impl Core {
         })?;
         let mut ctx = SessionContext::new(cwd.clone());
         ctx.title = title.clone();
+        ctx.model = options.0.clone();
+        ctx.effort = options.1.clone();
         let mut stop = self.stop_signal.subscribe();
         let session = tokio::select! {
             result = adapter.start_session(ctx) => result?,
@@ -374,6 +380,9 @@ impl Core {
         };
         let now = now_ms();
         let info = ThreadInfo {
+            workspace_id: None,
+            model: options.0.clone(),
+            effort: options.1.clone(),
             thread_id: command.as_ref().map_or_else(ThreadId::new, |(_, id)| *id),
             provider: provider.to_owned(),
             cwd: cwd.to_string_lossy().into_owned(),
@@ -391,18 +400,41 @@ impl Core {
                 .execute(move |store| store.create_thread_and_complete(&id, &copy))
                 .await?;
             let result: regia_protocol::methods::ThreadCreateResult = serde_json::from_value(saved)?;
-            if let Err(error) = self.install_session(info.thread_id, provider.to_owned(), session).await {
+            if let Err(error) = self
+                .install_configured_session(info.thread_id, provider.to_owned(), session, options.0, options.1)
+                .await
+            {
                 tracing::warn!(%error, "created thread session installation failed");
             }
             return Ok(result.thread);
         }
         self.store.execute(move |store| store.create_thread(&copy)).await?;
-        self.install_session(info.thread_id, provider.to_owned(), session)
+        let thread_id = info.thread_id;
+        let info = self
+            .readers
+            .execute(move |conn| Ok(regia_storage::ReadStore::new(conn).thread(thread_id)?))
+            .await?
+            .ok_or(regia_storage::StorageError::ThreadNotFound(thread_id))?;
+        self.install_configured_session(info.thread_id, provider.to_owned(), session, options.0, options.1)
             .await?;
         Ok(info)
     }
 
-    async fn install_session(&self, thread_id: ThreadId, provider: String, mut session: Session) -> Result<()> {
+    #[cfg(test)]
+    async fn install_session(&self, thread_id: ThreadId, provider: String, session: Session) -> Result<()> {
+        self.install_configured_session(thread_id, provider, session, None, None)
+            .await
+    }
+
+    async fn install_configured_session(
+        &self,
+        thread_id: ThreadId,
+        provider: String,
+        mut session: Session,
+        model: Option<String>,
+        effort: Option<String>,
+    ) -> Result<()> {
+        let managed_provider = provider.clone();
         if let Some(id) = session.native_session_id() {
             let name = provider.clone();
             self.store
@@ -667,6 +699,9 @@ impl Core {
         self.sessions.lock().await.insert(
             thread_id,
             ManagedSession {
+                provider: managed_provider,
+                model,
+                effort,
                 session,
                 task,
                 shutting_down,
@@ -682,17 +717,48 @@ impl Core {
         Ok(())
     }
 
-    async fn ensure_session(&self, thread_id: ThreadId) -> Result<()> {
+    async fn ensure_session(
+        &self,
+        thread_id: ThreadId,
+        options: Option<(Option<String>, Option<String>)>,
+    ) -> Result<()> {
         let thread_lock = self.thread_setup.lock().await.entry(thread_id).or_default().clone();
         let _thread_setup = thread_lock.lock().await;
         let _setup = self.setup.read().await;
         if self.stopping.load(std::sync::atomic::Ordering::Acquire) {
             return Err(regia_protocol::ProtocolError::new(regia_protocol::ErrorKind::ShuttingDown).into());
         }
+        let mut selected = options.unwrap_or_default();
+        let needs_restart = {
+            let sessions = self.sessions.lock().await;
+            if let Some(managed) = sessions.get(&thread_id) {
+                if selected.0.is_none() {
+                    selected.0 = managed.model.clone();
+                }
+                if selected.1.is_none() {
+                    selected.1 = managed.effort.clone();
+                }
+                managed.provider == regia_providers::claude::PROVIDER_ID
+                    && (managed.model != selected.0 || managed.effort != selected.1)
+            } else {
+                false
+            }
+        };
+        if needs_restart
+            && self
+                .store
+                .execute(move |store| store.running_turn(thread_id))
+                .await?
+                .is_some()
+        {
+            return Err(regia_storage::StorageError::TurnInProgress(thread_id).into());
+        }
         let stale = {
             let mut sessions = self.sessions.lock().await;
             match sessions.get(&thread_id) {
-                Some(managed) if !managed.invalid.load(std::sync::atomic::Ordering::Acquire) => return Ok(()),
+                Some(managed) if !needs_restart && !managed.invalid.load(std::sync::atomic::Ordering::Acquire) => {
+                    return Ok(());
+                }
                 Some(_) => sessions.remove(&thread_id),
                 None => None,
             }
@@ -719,6 +785,12 @@ impl Core {
             .execute(move |store| Ok((store.thread(thread_id)?, store.native_session(thread_id)?)))
             .await?;
         let info = info.ok_or(regia_storage::StorageError::ThreadNotFound(thread_id))?;
+        if selected.0.is_none() {
+            selected.0 = info.model.clone();
+        }
+        if selected.1.is_none() {
+            selected.1 = info.effort.clone();
+        }
         let adapter = self
             .providers
             .get(&info.provider)
@@ -728,6 +800,8 @@ impl Core {
         let mut context = SessionContext::new(info.cwd);
         context.title = info.title;
         context.resume = native;
+        context.model = selected.0.clone();
+        context.effort = selected.1.clone();
         let mut stop = self.stop_signal.subscribe();
         let session = tokio::select! {
             result = async {
@@ -747,7 +821,8 @@ impl Core {
             } => result?,
             _ = stop.wait_for(|stopping| *stopping) => return Err(regia_protocol::ProtocolError::new(regia_protocol::ErrorKind::ShuttingDown).into()),
         };
-        self.install_session(thread_id, info.provider, session).await
+        self.install_configured_session(thread_id, info.provider, session, selected.0, selected.1)
+            .await
     }
 
     async fn turn_lock(&self, thread_id: ThreadId) -> Arc<Mutex<()>> {
@@ -760,8 +835,24 @@ impl Core {
         self.send_inner(thread_id, input, None).await
     }
 
-    async fn send_inner(&self, thread_id: ThreadId, input: TurnInput, command_id: Option<&str>) -> Result<TurnId> {
-        self.ensure_session(thread_id).await?;
+    async fn send_inner(&self, thread_id: ThreadId, mut input: TurnInput, command_id: Option<&str>) -> Result<TurnId> {
+        if input.model.is_none() || input.effort.is_none() {
+            let info = self
+                .readers
+                .execute(move |conn| Ok(regia_storage::ReadStore::new(conn).thread(thread_id)?))
+                .await?
+                .ok_or(regia_storage::StorageError::ThreadNotFound(thread_id))?;
+            if input.model.is_none() {
+                input.model = info.model;
+            }
+            if input.effort.is_none() {
+                input.effort = info.effort;
+            }
+        }
+        let selected_model = input.model.clone();
+        let selected_effort = input.effort.clone();
+        self.ensure_session(thread_id, Some((selected_model.clone(), selected_effort.clone())))
+            .await?;
         let setup = self.setup.read().await;
         if self.stopping.load(std::sync::atomic::Ordering::Acquire) {
             return Err(regia_protocol::ProtocolError::new(regia_protocol::ErrorKind::ShuttingDown).into());
@@ -769,6 +860,10 @@ impl Core {
         let (session, barrier, forward_barrier, observed, event_gate, mut overflow, accepting, invalid) = {
             let sessions = self.sessions.lock().await;
             let managed = sessions.get(&thread_id).ok_or_else(|| anyhow!("session not active"))?;
+            if managed.provider == regia_providers::claude::PROVIDER_ID {
+                input.model = None;
+                input.effort = None;
+            }
             (
                 managed.session.clone(),
                 managed.barrier.clone(),
@@ -867,6 +962,7 @@ impl Core {
                         NewEvent::new(thread_id, Some(turn_id), now, EventPayload::TurnStarted),
                     ],
                 )?;
+                store.set_thread_agent_options(thread_id, selected_model.as_deref(), selected_effort.as_deref())?;
                 if let Some((id, value)) = known {
                     known_commands.lock().unwrap().insert(id, ("thread.send", value));
                 }
@@ -1121,6 +1217,11 @@ impl Core {
         for adapter in self.providers.values() {
             let probe = adapter.probe().await;
             providers.push(regia_protocol::methods::ProviderInfo {
+                models: if probe.is_ok() {
+                    adapter.models().await
+                } else {
+                    Vec::new()
+                },
                 id: adapter.id().to_owned(),
                 available: probe.is_ok(),
                 version: probe.as_ref().ok().cloned().flatten(),
@@ -1258,6 +1359,7 @@ impl Core {
                 params.cwd.into(),
                 params.title,
                 Some((id.clone(), thread_id)),
+                (params.model, params.effort),
             )
             .await
         {
@@ -1316,7 +1418,7 @@ impl Core {
                 return self.save_command(id, "thread.send", &result).await;
             }
         }
-        if let Err(error) = self.ensure_session(params.thread_id).await {
+        if let Err(error) = self.ensure_session(params.thread_id, None).await {
             if error.downcast_ref::<regia_protocol::ProtocolError>().is_some()
                 || error.downcast_ref::<ProviderError>().is_some_and(|error| {
                     provider_rejected_send(error) || matches!(error, ProviderError::Unavailable { .. })
@@ -1331,7 +1433,15 @@ impl Core {
             return Err(error);
         }
         let turn_id = match self
-            .send_inner(params.thread_id, TurnInput::new(params.text), Some(&id))
+            .send_inner(
+                params.thread_id,
+                TurnInput {
+                    text: params.text,
+                    model: params.model,
+                    effort: params.effort,
+                },
+                Some(&id),
+            )
             .await
         {
             Ok(turn_id) => turn_id,
@@ -1738,6 +1848,8 @@ mod tests {
         .await
         .unwrap();
         let params = ThreadSendParams {
+            model: None,
+            effort: None,
             command_id: CommandId::new(),
             thread_id: thread.thread_id,
             text: "hello".into(),
@@ -1799,6 +1911,8 @@ mod tests {
             .await
             .unwrap();
         let params = ThreadSendParams {
+            model: None,
+            effort: None,
             command_id: CommandId::new(),
             thread_id: thread.thread_id,
             text: "retry".into(),
@@ -1892,6 +2006,8 @@ mod tests {
         .await
         .unwrap();
         let params = ThreadSendParams {
+            model: None,
+            effort: None,
             command_id: CommandId::new(),
             thread_id: thread.thread_id,
             text: "flood".into(),
@@ -1912,6 +2028,8 @@ mod tests {
         );
         assert!(core.send(other.thread_id, "normal".into()).await.is_ok());
         let retry = ThreadSendParams {
+            model: None,
+            effort: None,
             command_id: CommandId::new(),
             thread_id: thread.thread_id,
             text: "after overflow".into(),

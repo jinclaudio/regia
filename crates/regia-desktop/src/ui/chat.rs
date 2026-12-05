@@ -859,15 +859,17 @@ fn render_row(
                 .child(TextView::new(&state).selectable(true).stream_fade(true))
                 .when(start == 0, |this| {
                     this.child(
-                        Button::new(("copy-assistant", id.0))
-                            .ghost()
-                            .xsmall()
-                            .label(labels.copy_message.clone())
-                            .on_click(move |_, _, cx| {
-                                if let Some(view) = app.upgrade() {
-                                    view.update(cx, |view, cx| view.copy_assistant_message(id, cx));
-                                }
-                            }),
+                        h_flex().w_full().justify_start().child(
+                            Button::new(("copy-assistant", id.0))
+                                .ghost()
+                                .xsmall()
+                                .label(labels.copy_message.clone())
+                                .on_click(move |_, _, cx| {
+                                    if let Some(view) = app.upgrade() {
+                                        view.update(cx, |view, cx| view.copy_assistant_message(id, cx));
+                                    }
+                                }),
+                        ),
                     )
                 })
         }
@@ -1204,6 +1206,9 @@ mod tests {
         let thread_id = ThreadId::new();
         let turn_id = TurnId::new();
         state.apply_ui_event(crate::state::UiEvent::Threads(vec![ThreadInfo {
+            workspace_id: None,
+            model: None,
+            effort: None,
             thread_id,
             provider: "claude_code".into(),
             cwd: "/tmp".into(),
@@ -1266,6 +1271,9 @@ mod tests {
         let thread_id = ThreadId::new();
         let turn_id = TurnId::new();
         state.apply_ui_event(crate::state::UiEvent::Threads(vec![ThreadInfo {
+            workspace_id: None,
+            model: None,
+            effort: None,
             thread_id,
             provider: "claude_code".into(),
             cwd: "/tmp".into(),
@@ -1380,6 +1388,9 @@ mod tests {
         let thread_id = ThreadId::new();
         let turn_id = TurnId::new();
         state.apply_ui_event(UiEvent::Threads(vec![ThreadInfo {
+            workspace_id: None,
+            model: None,
+            effort: None,
             thread_id,
             provider: "fake".into(),
             cwd: "/tmp".into(),

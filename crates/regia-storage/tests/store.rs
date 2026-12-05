@@ -19,6 +19,9 @@ const NOW: i64 = 1_767_000_000_000;
 
 fn thread_info(thread_id: ThreadId, provider: &str) -> ThreadInfo {
     ThreadInfo {
+        workspace_id: None,
+        model: None,
+        effort: None,
         thread_id,
         provider: provider.into(),
         cwd: "/tmp/project".into(),
@@ -62,12 +65,12 @@ fn read_all_bytes(path: &Path) -> Vec<u8> {
 
 // ---- 3.1 迁移 ----
 
-/// 空库初始化：schema 为 v1，核心表都在。
+/// 空库初始化：schema 为最新版本，核心表都在。
 #[test]
-fn fresh_database_initializes_schema_v1() {
+fn fresh_database_initializes_current_schema() {
     let mut store = Store::open_in_memory().expect("open");
     assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 2);
+    assert_eq!(SCHEMA_VERSION, 3);
 
     // 每张表都可读写，说明 DDL 完整执行。
     let thread_id = new_thread(&mut store, "fake");

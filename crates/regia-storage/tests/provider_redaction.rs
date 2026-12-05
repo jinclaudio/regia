@@ -78,6 +78,9 @@ async fn fake_native_frames_stay_structured_and_are_redacted_by_storage() {
     let turn = TurnId::new();
     store
         .create_thread(&ThreadInfo {
+            workspace_id: None,
+            model: None,
+            effort: None,
             thread_id: thread,
             provider: "fake".into(),
             cwd: "/tmp/project".into(),
@@ -181,6 +184,9 @@ async fn fake_native_frames_stay_structured_and_are_redacted_by_storage() {
         let turn = TurnId::new();
         store
             .create_thread(&ThreadInfo {
+                workspace_id: None,
+                model: None,
+                effort: None,
                 thread_id: thread,
                 provider: "fake".into(),
                 cwd: "/tmp/project".into(),

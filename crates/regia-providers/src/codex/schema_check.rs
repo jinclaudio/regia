@@ -332,6 +332,8 @@ mod tests {
         );
 
         let turn = serde_json::to_value(TurnStartParams {
+            model: None,
+            effort: None,
             thread_id: "t".to_owned(),
             input: vec![UserInput::Text { text: "hi".to_owned() }],
             cwd: None,
@@ -699,6 +701,8 @@ mod tests {
         add(
             "turn/start",
             serde_json::to_value(TurnStartParams {
+                model: None,
+                effort: None,
                 thread_id: "t".to_owned(),
                 input: vec![UserInput::Text { text: "hi".to_owned() }],
                 cwd: None,

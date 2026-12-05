@@ -29,6 +29,11 @@ pub trait ProviderAdapter: Send + Sync + std::fmt::Debug {
     /// 在 [`SessionContext::resume`] 指向的原生会话上继续；未声明 `resume` 时返回 `Unsupported`。
     async fn resume_session(&self, ctx: SessionContext) -> Result<Session, ProviderError>;
 
+    /// Provider model catalogue; empty if unavailable.
+    async fn models(&self) -> Vec<regia_protocol::methods::ProviderModel> {
+        Vec::new()
+    }
+
     /// Stop and reap every process, including sessions still initializing.
     async fn shutdown(&self) {}
 

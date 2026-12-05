@@ -313,6 +313,81 @@ impl ProviderAdapter for CodexAdapter {
         Ok(Some(text))
     }
 
+    async fn models(&self) -> Vec<regia_protocol::methods::ProviderModel> {
+        let fallback = || {
+            vec![regia_protocol::methods::ProviderModel {
+                id: "gpt-6.2-sol".into(),
+                is_default: false,
+                efforts: ["low", "medium", "high", "xhigh"]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+                default_effort: None,
+            }]
+        };
+        let Ok(cwd) = std::env::current_dir() else {
+            return fallback();
+        };
+        let Ok((connection, incoming)) = self.connect(&SessionContext::new(cwd)) else {
+            return fallback();
+        };
+        let mut skipped = Vec::new();
+        let result = async {
+            let (_, mut incoming) = self.handshake(&connection, incoming, &mut skipped).await?;
+            let mut cursor: Option<String> = None;
+            let mut models = Vec::new();
+            for _ in 0..10 {
+                let params = json!({"limit": 100, "cursor": cursor});
+                let (response, next) = request_routed(
+                    connection.clone(),
+                    incoming,
+                    &mut skipped,
+                    "model/list",
+                    &params,
+                    self.config.request_timeout,
+                    None,
+                )
+                .await?;
+                incoming = next;
+                if let Some(data) = response.result.get("data").and_then(Value::as_array) {
+                    for entry in data {
+                        if let Some(id) = entry.get("model").and_then(Value::as_str) {
+                            models.push(regia_protocol::methods::ProviderModel {
+                                id: id.into(),
+                                is_default: entry.get("isDefault").and_then(Value::as_bool).unwrap_or(false),
+                                efforts: entry
+                                    .get("supportedReasoningEfforts")
+                                    .and_then(Value::as_array)
+                                    .into_iter()
+                                    .flatten()
+                                    .filter_map(|effort| {
+                                        effort.get("reasoningEffort").and_then(Value::as_str).map(str::to_owned)
+                                    })
+                                    .collect(),
+                                default_effort: entry
+                                    .get("defaultReasoningEffort")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned),
+                            });
+                        }
+                    }
+                }
+                cursor = response
+                    .result
+                    .get("nextCursor")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                if cursor.is_none() {
+                    break;
+                }
+            }
+            Ok::<_, ProviderError>(models)
+        }
+        .await;
+        connection.shutdown().await;
+        result.ok().filter(|models| !models.is_empty()).unwrap_or_else(fallback)
+    }
+
     async fn start_session(&self, ctx: SessionContext) -> Result<Session, ProviderError> {
         if !ctx.cwd.is_dir() {
             return Err(ProviderError::Unavailable {
@@ -333,7 +408,7 @@ impl ProviderAdapter for CodexAdapter {
             cwd: ctx.cwd.to_string_lossy().into_owned(),
             approval_policy: self.config.approval_policy,
             sandbox: self.config.sandbox,
-            model: self.config.model.clone(),
+            model: ctx.model.clone().or_else(|| self.config.model.clone()),
             base_instructions: None,
             developer_instructions: None,
         };
@@ -421,7 +496,7 @@ impl ProviderAdapter for CodexAdapter {
             cwd: Some(ctx.cwd.to_string_lossy().into_owned()),
             approval_policy: self.config.approval_policy,
             sandbox: self.config.sandbox,
-            model: self.config.model.clone(),
+            model: ctx.model.clone().or_else(|| self.config.model.clone()),
         };
         let (response, incoming) = match request_routed(
             connection.clone(),
@@ -798,7 +873,7 @@ enum PendingRequest {
 enum Cmd {
     StartTurn {
         local: TurnId,
-        text: String,
+        input: TurnInput,
         reply: oneshot::Sender<Result<(), ProviderError>>,
     },
     /// 取消。目标校验、中断事务与终态裁决全部在 Pump 内完成。
@@ -867,7 +942,7 @@ impl SessionDriver for CodexSession {
         // 启动事务属于 Pump：即使调用方 drop 了这个 future，回合槽位不会泄漏。
         self.ask(|reply| Cmd::StartTurn {
             local: turn_id,
-            text: input.text,
+            input,
             reply,
         })
         .await
@@ -1216,8 +1291,8 @@ impl Pump {
     async fn handle_cmd(&mut self, cmd: Cmd) -> bool {
         match cmd {
             Cmd::Close => false,
-            Cmd::StartTurn { local, text, reply } => {
-                self.start_turn(local, text, reply);
+            Cmd::StartTurn { local, input, reply } => {
+                self.start_turn(local, input, reply);
                 true
             }
             Cmd::Cancel { target, reply } => {
@@ -1248,7 +1323,7 @@ impl Pump {
     }
 
     /// `turn/start` 启动事务：登记回合、写请求、记 pending。响应到达前槽位属于 Pump。
-    fn start_turn(&mut self, local: TurnId, text: String, reply: oneshot::Sender<Result<(), ProviderError>>) {
+    fn start_turn(&mut self, local: TurnId, input: TurnInput, reply: oneshot::Sender<Result<(), ProviderError>>) {
         if self.stopped() {
             let _ = reply.send(Err(ProviderError::Unavailable {
                 detail: "codex app-server stopped".to_owned(),
@@ -1277,7 +1352,9 @@ impl Pump {
         });
         let params = TurnStartParams {
             thread_id: thread.0,
-            input: vec![UserInput::Text { text }],
+            input: vec![UserInput::Text { text: input.text }],
+            model: input.model,
+            effort: input.effort,
             cwd: None,
             client_user_message_id: Some(local.to_string()),
         };

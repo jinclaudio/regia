@@ -16,7 +16,10 @@ pub struct StatusLine {
     pub connection_key: &'static str,
     pub turn_key: &'static str,
     pub provider: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
     pub cwd: String,
+    pub workspace: Option<String>,
     pub cursor: Option<u64>,
     pub latency_p95: Option<f64>,
 }
@@ -36,9 +39,19 @@ impl StatusLine {
                     crate::backend::first_available_provider(&state.providers).map(|provider| provider.id.clone())
                 })
                 .unwrap_or_default(),
+            model: thread
+                .and_then(|thread| state.agent_options.get(&thread.info.thread_id))
+                .and_then(|options| options.0.clone()),
+            effort: thread
+                .and_then(|thread| state.agent_options.get(&thread.info.thread_id))
+                .and_then(|options| options.1.clone()),
             cwd: thread
                 .map(|thread| thread.info.cwd.clone())
                 .unwrap_or_else(|| state.draft_cwd.clone()),
+            workspace: thread
+                .and_then(|thread| thread.info.workspace_id)
+                .and_then(|id| state.workspaces.iter().find(|workspace| workspace.workspace_id == id))
+                .map(|workspace| workspace.name.clone()),
             cursor: state.cursor(),
             latency_p95,
         }
@@ -74,10 +87,16 @@ pub fn render(state: &AppState, chat: &Entity<ChatRows>, cx: &App) -> impl IntoE
             Some(line.provider).filter(|provider| !provider.is_empty()),
             |this, provider| this.left(div().child(state.text_with("status-provider", &[("provider", provider)]))),
         )
-        .left(div().child(state.text_with("status-cwd", &[("cwd", line.cwd)])))
-        .when_some(line.latency_p95, |this, p95| {
-            this.right(div().child(state.text_with("status-latency", &[("p95", format!("{p95:.1}"))])))
+        .when_some(line.model, |this, model| {
+            this.left(div().child(state.text_with("status-model", &[("model", model)])))
         })
+        .when_some(line.effort, |this, effort| {
+            this.left(div().child(state.text_with("status-effort", &[("effort", effort)])))
+        })
+        .when_some(line.workspace, |this, workspace| {
+            this.left(div().child(state.text_with("status-workspace", &[("workspace", workspace)])))
+        })
+        .left(div().child(state.text_with("status-cwd", &[("cwd", line.cwd)])))
         .when_some(line.cursor, |this, cursor| {
             this.right(div().child(state.text_with("status-cursor", &[("seq", cursor.to_string())])))
         })

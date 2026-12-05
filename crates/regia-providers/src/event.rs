@@ -14,23 +14,29 @@ use regia_protocol::ids::{NativeSessionId, TurnId};
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TurnInput {
     pub text: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
 }
 
 impl TurnInput {
     pub fn new(text: impl Into<String>) -> Self {
-        Self { text: text.into() }
+        Self {
+            text: text.into(),
+            model: None,
+            effort: None,
+        }
     }
 }
 
 impl From<String> for TurnInput {
     fn from(text: String) -> Self {
-        Self { text }
+        Self::new(text)
     }
 }
 
 impl From<&str> for TurnInput {
     fn from(text: &str) -> Self {
-        Self { text: text.to_owned() }
+        Self::new(text)
     }
 }
 

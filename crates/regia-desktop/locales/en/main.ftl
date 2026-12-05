@@ -120,3 +120,21 @@ chat-event-truncated = Event content was truncated.
 chat-event-truncated-bytes = Event content was truncated (original size: { $bytes } bytes).
 chat-event-unavailable = Event content is unavailable because it was too large.
 chat-event-unavailable-bytes = Event content is unavailable because it was too large (original size: { $bytes } bytes).
+workspace-add = Add workspace
+workspace-new-thread = New thread in workspace
+workspace-toggle = Toggle workspace
+workspace-unassigned = Other threads
+
+status-workspace = Workspace: { $workspace }
+agent-provider = New thread agent
+agent-model = Model
+agent-effort = Thinking
+agent-default = Default
+
+status-model = Model: { $model }
+status-effort = Thinking: { $effort }
+agent-custom-model = Custom model…
+agent-custom-model-placeholder = Model name
+agent-apply = Apply
+agent-cancel = Cancel
+workspace-path-placeholder = Absolute path to a directory

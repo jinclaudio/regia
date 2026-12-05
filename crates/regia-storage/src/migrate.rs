@@ -12,6 +12,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_init.sql"),
     include_str!("../migrations/0002_create_reservations.sql"),
+    include_str!("../migrations/0003_workspaces.sql"),
 ];
 
 /// 本构建支持的 schema 版本。
@@ -84,5 +85,57 @@ pub fn run(conn: &mut Connection) -> Result<u32> {
             tx
         };
         tx.commit()?;
+    }
+}
+
+#[cfg(test)]
+mod workspace_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_threads_are_grouped_by_cwd_without_losing_data() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(MIGRATIONS[0]).unwrap();
+        conn.execute_batch(MIGRATIONS[1]).unwrap();
+        conn.execute("INSERT INTO meta (key, value) VALUES ('schema_version', '2')", [])
+            .unwrap();
+        conn.execute_batch(
+            "INSERT INTO threads (thread_id, provider, cwd, title, status, created_ms, last_activity_ms) VALUES
+            ('a', 'fake', '/old/path', 'first', 'idle', 10, 10),
+            ('b', 'fake', '/old/path', 'second', 'idle', 20, 20),
+            ('c', 'fake', '/other/path', NULL, 'idle', 30, 30);",
+        )
+        .unwrap();
+        run(&mut conn).unwrap();
+        let count: i64 = conn
+            .query_row("SELECT count(*) FROM workspaces", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 2);
+        let grouped: i64 = conn
+            .query_row(
+                "SELECT count(DISTINCT workspace_id) FROM threads WHERE cwd = '/old/path'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(grouped, 1);
+        let preserved: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM threads WHERE title IN ('first', 'second') AND workspace_id IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(preserved, 2);
+        conn.execute("INSERT INTO threads (thread_id, provider, cwd, status, created_ms, last_activity_ms) VALUES ('d', 'fake', '/old/path', 'idle', 40, 40)", []).unwrap();
+        let grouped: i64 = conn
+            .query_row(
+                "SELECT count(DISTINCT workspace_id) FROM threads WHERE cwd = '/old/path'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(grouped, 1);
+        run(&mut conn).unwrap();
     }
 }

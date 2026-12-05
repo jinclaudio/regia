@@ -275,6 +275,9 @@ class Server:
                     },
                 )
             return
+        if method == "model/list" and "models" in self.script:
+            respond(request_id, {"data": self.script["models"], "nextCursor": None})
+            return
         if method in ("thread/start", "thread/resume"):
             if method == "thread/resume" and self.script.get("resumeError"):
                 error = self.script["resumeError"]

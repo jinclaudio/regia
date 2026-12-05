@@ -20,8 +20,8 @@ pub use migrate::SCHEMA_VERSION;
 pub use redact::{MASK, Redactor, is_secret_key};
 
 use regia_protocol::event::{Event, EventEnvelope, EventPayload, TurnOutcome};
-use regia_protocol::ids::{HostId, NativeSessionId, PermissionRequestId, ThreadId, TurnId};
-use regia_protocol::methods::{EventsPage, ThreadInfo, ThreadStatus};
+use regia_protocol::ids::{HostId, NativeSessionId, PermissionRequestId, ThreadId, TurnId, WorkspaceId};
+use regia_protocol::methods::{EventsPage, ThreadInfo, ThreadStatus, WorkspaceInfo};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -201,8 +201,20 @@ fn from_sql_json(index: usize, value: String) -> rusqlite::Result<Value> {
         .map_err(|e| rusqlite::Error::FromSqlConversionFailure(index, rusqlite::types::Type::Text, Box::new(e)))
 }
 
+fn row_to_workspace(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorkspaceInfo> {
+    Ok(WorkspaceInfo {
+        workspace_id: parse_uuid(&row.get::<_, String>(0)?)?,
+        name: row.get(1)?,
+        path: row.get(2)?,
+        created_ms: row.get(3)?,
+    })
+}
+
 fn row_to_thread(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadInfo> {
     Ok(ThreadInfo {
+        workspace_id: row.get::<_, Option<String>>(9)?.map(|s| parse_uuid(&s)).transpose()?,
+        model: row.get(10)?,
+        effort: row.get(11)?,
         thread_id: parse_uuid(&row.get::<_, String>(0)?)?,
         provider: row.get(1)?,
         cwd: row.get(2)?,
@@ -219,7 +231,7 @@ const THREAD_COLUMNS: &str = "t.thread_id, t.provider, t.cwd, t.title, t.status,
      t.last_activity_ms, t.last_thread_seq, \
      (SELECT turn_id FROM turns \
        WHERE turns.thread_id = t.thread_id AND turns.status = 'running' \
-       ORDER BY turns.started_ms DESC LIMIT 1)";
+       ORDER BY turns.started_ms DESC LIMIT 1), t.workspace_id, t.model, t.effort";
 
 fn row_to_envelope(row: &rusqlite::Row<'_>) -> rusqlite::Result<EventEnvelope> {
     let event_json: String = row.get(5)?;
@@ -540,6 +552,25 @@ impl<'a> ReadStore<'a> {
         Self { conn }
     }
 
+    pub fn workspaces(&self) -> Result<Vec<WorkspaceInfo>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT workspace_id, name, path, created_ms FROM workspaces ORDER BY name, path")?;
+        let rows = stmt.query_map([], row_to_workspace)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn workspace(&self, id: WorkspaceId) -> Result<Option<WorkspaceInfo>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT workspace_id, name, path, created_ms FROM workspaces WHERE workspace_id = ?1",
+                [id.to_string()],
+                row_to_workspace,
+            )
+            .optional()?)
+    }
+
     pub fn thread(&self, thread_id: ThreadId) -> Result<Option<ThreadInfo>> {
         let sql = format!("SELECT {THREAD_COLUMNS} FROM threads t WHERE t.thread_id = ?1");
         Ok(self
@@ -725,6 +756,34 @@ impl Store {
         parse_host_id(&raw)
     }
 
+    // ---- workspaces ----
+
+    pub fn create_workspace(&mut self, workspace: &WorkspaceInfo) -> Result<WorkspaceInfo> {
+        let name = self.redacted_opt(Some(&workspace.name)).unwrap_or_default();
+        self.conn.execute(
+            "INSERT INTO workspaces (workspace_id, name, path, created_ms) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(path) DO NOTHING",
+            params![workspace.workspace_id.to_string(), name, workspace.path, workspace.created_ms],
+        )?;
+        Ok(self.conn.query_row(
+            "SELECT workspace_id, name, path, created_ms FROM workspaces WHERE path = ?1",
+            [&workspace.path],
+            row_to_workspace,
+        )?)
+    }
+
+    pub fn rename_workspace(&mut self, id: WorkspaceId, name: &str) -> Result<bool> {
+        let name = self.redacted_opt(Some(name)).unwrap_or_default();
+        Ok(self.conn.execute(
+            "UPDATE workspaces SET name = ?2 WHERE workspace_id = ?1",
+            params![id.to_string(), name],
+        )? != 0)
+    }
+
+    /// Removes only empty workspaces; existing threads and their history are never deleted.
+    pub fn remove_workspace(&mut self, id: WorkspaceId) -> Result<bool> {
+        Ok(self.conn.execute("DELETE FROM workspaces WHERE workspace_id = ?1 AND NOT EXISTS (SELECT 1 FROM threads WHERE workspace_id = ?1)", [id.to_string()])? != 0)
+    }
+
     // ---- threads ----
 
     /// 新建 Thread。
@@ -735,8 +794,8 @@ impl Store {
         let title = self.redacted_opt(info.title.as_deref());
         self.conn.execute(
             "INSERT INTO threads
-                (thread_id, provider, cwd, title, status, created_ms, last_activity_ms, last_thread_seq)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)",
+                (thread_id, provider, cwd, title, status, created_ms, last_activity_ms, last_thread_seq, model, effort)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9)",
             params![
                 info.thread_id.to_string(),
                 info.provider,
@@ -744,8 +803,25 @@ impl Store {
                 title,
                 status_str(info.status),
                 info.created_ms,
-                info.last_activity_ms
+                info.last_activity_ms,
+                self.redacted_opt(info.model.as_deref()),
+                self.redacted_opt(info.effort.as_deref())
             ],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_thread_agent_options(
+        &mut self,
+        thread_id: ThreadId,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> Result<()> {
+        let model = self.redacted_opt(model);
+        let effort = self.redacted_opt(effort);
+        self.conn.execute(
+            "UPDATE threads SET model = COALESCE(?2, model), effort = COALESCE(?3, effort) WHERE thread_id = ?1",
+            params![thread_id.to_string(), model, effort],
         )?;
         Ok(())
     }
@@ -1358,10 +1434,18 @@ impl Store {
         let title = self.redacted_opt(info.title.as_deref());
         let mut stored_info = info.clone();
         stored_info.title = title.clone();
+        stored_info.model = self.redacted_opt(info.model.as_deref());
+        stored_info.effort = self.redacted_opt(info.effort.as_deref());
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute("INSERT INTO threads (thread_id, provider, cwd, title, status, created_ms, last_activity_ms, last_thread_seq, model, effort) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9)", params![info.thread_id.to_string(), info.provider, info.cwd, title, status_str(info.status), info.created_ms, info.last_activity_ms, stored_info.model, stored_info.effort])?;
+        let raw: String = tx.query_row(
+            "SELECT workspace_id FROM threads WHERE thread_id = ?1",
+            [info.thread_id.to_string()],
+            |row| row.get(0),
+        )?;
+        stored_info.workspace_id = Some(parse_uuid(&raw)?);
         let mut value = serde_json::to_value(regia_protocol::methods::ThreadCreateResult { thread: stored_info })?;
         self.redactor.redact_json(&mut value);
-        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute("INSERT INTO threads (thread_id, provider, cwd, title, status, created_ms, last_activity_ms, last_thread_seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)", params![info.thread_id.to_string(), info.provider, info.cwd, title, status_str(info.status), info.created_ms, info.last_activity_ms])?;
         let changed = tx.execute("UPDATE commands SET result_json = ?2 WHERE command_id = ?1 AND method = 'thread.create' AND result_json = ?3 AND EXISTS (SELECT 1 FROM create_reservations WHERE command_id = ?1 AND thread_id = ?4)", params![command_id, value.to_string(), COMMAND_PENDING, info.thread_id.to_string()])?;
         if changed != 1 {
             return Err(StorageError::Corrupt(

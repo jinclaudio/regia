@@ -2518,3 +2518,38 @@ async fn resumed_session_rejects_ids_returned_in_history() {
     );
     session.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn turn_start_passes_model_and_effort_to_app_server() {
+    let (_temp, case) = with_cwd(
+        "model-options",
+        json!({"turns": [{"match":"hello", "frames":[{"delta":"ok"}]}]}),
+    );
+    let adapter = case.adapter();
+    let session = adapter
+        .start_session(regia_providers::SessionContext::new(case.cwd()))
+        .await
+        .unwrap();
+    let mut input = regia_providers::TurnInput::new("hello");
+    input.model = Some("custom-model".into());
+    input.effort = Some("high".into());
+    session.send(regia_protocol::TurnId::new(), input).await.unwrap();
+    let request = case.wait_for_sent(|frame| frame["method"] == "turn/start").await;
+    assert_eq!(request["params"]["model"], "custom-model");
+    assert_eq!(request["params"]["effort"], "high");
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn model_catalog_comes_from_app_server() {
+    let (_temp, case) = with_cwd(
+        "model-list",
+        json!({"models": [{"model":"test-model","isDefault":true,"supportedReasoningEfforts":[{"reasoningEffort":"low"},{"reasoningEffort":"high"}],"defaultReasoningEffort":"high"}]}),
+    );
+    let models = case.adapter().models().await;
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0].id, "test-model");
+    assert!(models[0].is_default);
+    assert_eq!(models[0].efforts, ["low", "high"]);
+    assert_eq!(models[0].default_effort.as_deref(), Some("high"));
+}

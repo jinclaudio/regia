@@ -490,6 +490,8 @@ impl Backend for MockBackend {
 fn seed(inner: &Arc<MockInner>) {
     for index in 0..inner.options.seeded_threads {
         let params = ThreadCreateParams {
+            model: None,
+            effort: None,
             command_id: CommandId::new(),
             provider: if index % 2 == 0 {
                 "claude_code".into()
@@ -552,6 +554,7 @@ async fn dispatch(inner: &Arc<MockInner>, command: Command) {
             let _ = tx.send(Ok(ProviderListResult {
                 providers: vec![
                     ProviderInfo {
+                        models: Vec::new(),
                         id: "claude_code".into(),
                         available: true,
                         version: Some("2.1.335".into()),
@@ -559,6 +562,7 @@ async fn dispatch(inner: &Arc<MockInner>, command: Command) {
                         unavailable_reason: None,
                     },
                     ProviderInfo {
+                        models: Vec::new(),
                         id: "codex".into(),
                         available: true,
                         version: Some("0.169.0".into()),
@@ -634,6 +638,9 @@ fn create_thread(inner: &MockInner, params: ThreadCreateParams) -> Result<Thread
     let thread_id = ThreadId::new();
     let now = inner.now_ms();
     let info = ThreadInfo {
+        workspace_id: None,
+        model: params.model,
+        effort: params.effort,
         thread_id,
         provider: params.provider,
         cwd: params.cwd,
@@ -1086,6 +1093,8 @@ mod tests {
             let command_id = CommandId::new();
             let error = backend
                 .send(ThreadSendParams {
+                    model: None,
+                    effort: None,
                     command_id,
                     thread_id,
                     text: "é".repeat(524_289),
@@ -1102,6 +1111,8 @@ mod tests {
             );
             backend
                 .send(ThreadSendParams {
+                    model: None,
+                    effort: None,
                     command_id,
                     thread_id,
                     text: "é".repeat(524_288),
@@ -1217,6 +1228,8 @@ mod tests {
 
     fn thread_params(provider: &str) -> ThreadCreateParams {
         ThreadCreateParams {
+            model: None,
+            effort: None,
             command_id: CommandId::new(),
             provider: provider.into(),
             cwd: "/tmp/project".into(),
@@ -1235,6 +1248,8 @@ mod tests {
     ) -> Vec<EventEnvelope> {
         let turn = backend
             .send(ThreadSendParams {
+                model: None,
+                effort: None,
                 command_id: CommandId::new(),
                 thread_id,
                 text: "run".into(),
@@ -1332,6 +1347,8 @@ mod tests {
             let mut receiver = backend.notifications();
             let turn = backend
                 .send(ThreadSendParams {
+                    model: None,
+                    effort: None,
                     command_id: CommandId::new(),
                     thread_id,
                     text: "run".into(),
@@ -1398,6 +1415,8 @@ mod tests {
             let mut receiver = backend.notifications();
             let turn = backend
                 .send(ThreadSendParams {
+                    model: None,
+                    effort: None,
                     command_id: CommandId::new(),
                     thread_id,
                     text: "long".into(),
@@ -1445,6 +1464,8 @@ mod tests {
             let mut receiver = backend.notifications();
             backend
                 .send(ThreadSendParams {
+                    model: None,
+                    effort: None,
                     command_id: CommandId::new(),
                     thread_id,
                     text: "first".into(),
@@ -1476,6 +1497,8 @@ mod tests {
             }
             let second = backend
                 .send(ThreadSendParams {
+                    model: None,
+                    effort: None,
                     command_id: CommandId::new(),
                     thread_id,
                     text: "second".into(),
@@ -1514,6 +1537,8 @@ mod tests {
             let mut receiver = backend.notifications();
             let turn = backend
                 .send(ThreadSendParams {
+                    model: None,
+                    effort: None,
                     command_id: CommandId::new(),
                     thread_id,
                     text: "hi".into(),
@@ -1587,6 +1612,8 @@ mod tests {
             let mut receiver = backend.notifications();
             let _ = backend
                 .send(ThreadSendParams {
+                    model: None,
+                    effort: None,
                     command_id: CommandId::new(),
                     thread_id,
                     text: "run".into(),
@@ -1643,6 +1670,8 @@ mod tests {
             let _ = command_id;
             assert_eq!(backend.list_threads().await.expect("list").threads.len(), 1);
             let send = ThreadSendParams {
+                model: None,
+                effort: None,
                 command_id: CommandId::new(),
                 thread_id: first.thread.thread_id,
                 text: "hello".into(),

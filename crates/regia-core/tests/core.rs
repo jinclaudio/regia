@@ -13,6 +13,8 @@ async fn command_id_replays_known_failures_after_environment_changes() {
         .unwrap();
     let cwd = dir.path().join("missing");
     let params = ThreadCreateParams {
+        model: None,
+        effort: None,
         command_id: CommandId::new(),
         provider: "fake".into(),
         cwd: cwd.to_string_lossy().into(),
@@ -92,6 +94,8 @@ async fn unavailable_provider_error_replays_after_restart() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("db");
     let params = ThreadCreateParams {
+        model: None,
+        effort: None,
         command_id: CommandId::new(),
         provider: "fake".into(),
         cwd: dir.path().to_string_lossy().into(),
@@ -205,6 +209,8 @@ async fn command_id_replays_success_without_duplicate_side_effects() {
         .await
         .unwrap();
     let create = ThreadCreateParams {
+        model: None,
+        effort: None,
         command_id: CommandId::new(),
         provider: "fake".into(),
         cwd: dir.path().to_string_lossy().into(),
@@ -214,6 +220,8 @@ async fn command_id_replays_success_without_duplicate_side_effects() {
     let second = core.create_command(create).await.unwrap();
     assert_eq!(first, second);
     let send = ThreadSendParams {
+        model: None,
+        effort: None,
         command_id: CommandId::new(),
         thread_id: first.thread.thread_id,
         text: "hello".into(),
@@ -396,6 +404,8 @@ async fn pending_command_after_side_effect_is_not_replayed_after_restart() {
     let mut events = core.subscribe();
     let thread = core.create_thread("fake", dir.path().to_owned(), None).await.unwrap();
     let params = ThreadSendParams {
+        model: None,
+        effort: None,
         command_id: CommandId::new(),
         thread_id: thread.thread_id,
         text: "once".into(),
@@ -441,6 +451,8 @@ async fn concurrent_identical_commands_replay_the_same_result() {
         .await
         .unwrap();
     let params = ThreadCreateParams {
+        model: None,
+        effort: None,
         command_id: CommandId::new(),
         provider: "fake".into(),
         cwd: dir.path().to_string_lossy().into(),
@@ -460,6 +472,8 @@ async fn known_pre_execution_failure_replays_original_error() {
         .await
         .unwrap();
     let mut params = ThreadCreateParams {
+        model: None,
+        effort: None,
         command_id: CommandId::new(),
         provider: "fake".into(),
         cwd: dir.path().join("missing").to_string_lossy().into(),
@@ -477,6 +491,8 @@ async fn restart_before_create_commit_replays_failure_without_thread() {
     let path = dir.path().join("db");
     let id = CommandId::new();
     let params = ThreadCreateParams {
+        model: None,
+        effort: None,
         command_id: id,
         provider: "fake".into(),
         cwd: dir.path().display().to_string(),
@@ -508,6 +524,8 @@ async fn restart_after_create_commit_replays_same_thread() {
     let id = CommandId::new();
     let thread_id = regia_protocol::ThreadId::new();
     let params = ThreadCreateParams {
+        model: None,
+        effort: None,
         command_id: id,
         provider: "fake".into(),
         cwd: dir.path().display().to_string(),
@@ -517,6 +535,9 @@ async fn restart_after_create_commit_replays_same_thread() {
         let mut store = regia_storage::Store::open(&path).unwrap();
         store.reserve_create(&id.to_string(), thread_id, 0).unwrap();
         let info = regia_protocol::methods::ThreadInfo {
+            workspace_id: None,
+            model: None,
+            effort: None,
             thread_id,
             provider: "fake".into(),
             cwd: params.cwd.clone(),
@@ -538,5 +559,60 @@ async fn restart_after_create_commit_replays_same_thread() {
     );
     assert_eq!(core.create_command(params).await.unwrap().thread.thread_id, thread_id);
     assert_eq!(regia_storage::Store::open(&path).unwrap().threads().unwrap().len(), 1);
+    core.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn claude_selection_restarts_and_resumes_with_requested_flags() {
+    use regia_providers::{TurnInput, claude::ClaudeAdapter};
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("script.json");
+    let log = dir.path().join("argv.log");
+    std::fs::write(&script, r#"[{"match":"one","frames":[{"$init":true},{"$delta":"ok"}]},{"match":"two","frames":[{"$init":true},{"$delta":"ok"}]}]"#).unwrap();
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../regia-providers/tests/fixtures/claude/scripted_cli.py");
+    let adapter = ClaudeAdapter::with_program("/bin/sh").with_args([
+        "-c".to_owned(),
+        "log=$1; script=$2; fixture=$3; shift 3; printf '%s\\n' START \"$@\" >> \"$log\"; exec python3 \"$fixture\" --script \"$script\" \"$@\"".to_owned(),
+        "regia".to_owned(), log.display().to_string(), script.display().to_string(), fixture.display().to_string(),
+    ]);
+    let core = Core::open(dir.path().join("db"), vec![Arc::new(adapter)])
+        .await
+        .unwrap();
+    let mut events = core.subscribe();
+    let thread = core
+        .create_thread("claude-code", dir.path().to_owned(), None)
+        .await
+        .unwrap();
+    for (text, model, effort) in [("one", "sonnet", "low"), ("two", "opus", "high")] {
+        let input = TurnInput {
+            text: text.into(),
+            model: Some(model.into()),
+            effort: Some(effort.into()),
+        };
+        let turn = core.send(thread.thread_id, input).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let event = events.recv().await.unwrap();
+                if event.turn_id == Some(turn) && matches!(event.event.payload, EventPayload::TurnEnd { .. }) {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+    let args = std::fs::read_to_string(log).unwrap();
+    assert!(args.contains("--model\nsonnet\n--effort\nlow"), "{args}");
+    assert!(args.contains("--model\nopus\n--effort\nhigh\n--resume\n"), "{args}");
+    let id = thread.thread_id;
+    let saved = core
+        .readers()
+        .execute(move |conn| Ok(regia_storage::ReadStore::new(conn).thread(id)?))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.model.as_deref(), Some("opus"));
+    assert_eq!(saved.effort.as_deref(), Some("high"));
     core.shutdown().await.unwrap();
 }

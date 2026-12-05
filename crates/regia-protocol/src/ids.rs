@@ -35,6 +35,10 @@ id_type!(
     HostId
 );
 id_type!(
+    /// 本地工作区。
+    WorkspaceId
+);
+id_type!(
     /// 会话（Thread）。
     ThreadId
 );
@@ -63,4 +67,4 @@ macro_rules! from_uuid {
         }
     )*};
 }
-from_uuid!(HostId, ThreadId, TurnId, CommandId, PermissionRequestId);
+from_uuid!(HostId, WorkspaceId, ThreadId, TurnId, CommandId, PermissionRequestId);

@@ -54,7 +54,8 @@ async fn run() -> Result<()> {
             "--socket" => socket = Some(input.next().context("missing --socket value")?),
             "--connect-cmd" => connect = Some(input.next().context("missing --connect-cmd value")?),
             "--connect-argv" => argv.push(input.next().context("missing --connect-argv value")?),
-            "--provider" | "--cwd" | "--title" | "--after" | "--thread" => {
+            "--provider" | "--cwd" | "--workspace" | "--name" | "--model" | "--effort" | "--title" | "--after"
+            | "--thread" => {
                 let value = input.next().with_context(|| format!("missing {arg} value"))?;
                 args.push(arg);
                 args.push(value);
@@ -83,7 +84,17 @@ async fn run() -> Result<()> {
     let client = Client::new(transport);
     let command_scope = (args.first().cloned(), args.get(1).cloned());
     let mut no_follow = false;
-    let (mut after, mut thread_filter, mut provider, mut cwd, mut title) = (None, None, None, None, None);
+    let (
+        mut after,
+        mut thread_filter,
+        mut provider,
+        mut cwd,
+        mut title,
+        mut workspace,
+        mut name,
+        mut model,
+        mut effort,
+    ) = (None, None, None, None, None, None, None, None, None);
     let mut positional = Vec::new();
     let mut args_iter = args.into_iter();
     positional.extend(args_iter.by_ref().take(2));
@@ -93,11 +104,23 @@ async fn run() -> Result<()> {
             break;
         }
         match (command_scope.0.as_deref(), command_scope.1.as_deref(), arg.as_str()) {
+            (Some("thread"), Some("new"), "--model") | (Some("thread"), Some("send"), "--model") => {
+                model = Some(args_iter.next().context("missing --model value")?)
+            }
+            (Some("thread"), Some("new"), "--effort") | (Some("thread"), Some("send"), "--effort") => {
+                effort = Some(args_iter.next().context("missing --effort value")?)
+            }
             (Some("thread"), Some("send"), "--no-follow") => no_follow = true,
             (Some("thread"), Some("new"), "--provider") => {
                 provider = Some(args_iter.next().context("missing --provider value")?)
             }
             (Some("thread"), Some("new"), "--cwd") => cwd = Some(args_iter.next().context("missing --cwd value")?),
+            (Some("thread"), Some("new"), "--workspace") => {
+                workspace = Some(args_iter.next().context("missing --workspace value")?)
+            }
+            (Some("workspace"), Some("new"), "--name") => {
+                name = Some(args_iter.next().context("missing --name value")?)
+            }
             (Some("thread"), Some("new"), "--title") => {
                 title = Some(args_iter.next().context("missing --title value")?)
             }
@@ -118,35 +141,138 @@ async fn run() -> Result<()> {
     match a.as_slice() {
         ["daemon", "status"] => call(&client, methods::DAEMON_STATUS, json!({}), json_mode).await?,
         ["daemon", "stop"] => call(&client, methods::DAEMON_SHUTDOWN, json!({}), json_mode).await?,
-        ["thread", "new"] => call(&client, methods::THREAD_CREATE, json!({"command_id":command,"provider":provider.context("missing --provider")?,"cwd":cwd.context("missing --cwd")?,"title":title}), json_mode).await?,
+        ["workspace", "list"] => call(&client, methods::WORKSPACE_LIST, json!({}), json_mode).await?,
+        ["workspace", "new", path] => {
+            let path = std::fs::canonicalize(path).context("workspace directory does not exist")?;
+            if !path.is_dir() {
+                bail!("workspace path is not a directory");
+            }
+            call(
+                &client,
+                methods::WORKSPACE_CREATE,
+                json!({"path":path.to_string_lossy(),"name":name}),
+                json_mode,
+            )
+            .await?;
+        }
+        ["thread", "new"] => {
+            if workspace.is_some() && cwd.is_some() {
+                bail!("--workspace and --cwd cannot be combined");
+            }
+            let cwd = if let Some(selected) = workspace {
+                let result: methods::WorkspaceListResult = client.request(methods::WORKSPACE_LIST, &json!({})).await?;
+                let matches: Vec<_> = result
+                    .workspaces
+                    .into_iter()
+                    .filter(|item| item.workspace_id.to_string() == selected || item.name == selected)
+                    .collect();
+                if matches.len() != 1 {
+                    bail!("workspace must match exactly one ID or name");
+                }
+                matches.into_iter().next().unwrap().path
+            } else {
+                cwd.context("missing --workspace or --cwd")?
+            };
+            if (model.is_some() || effort.is_some())
+                && !client
+                    .hello()
+                    .await?
+                    .capabilities
+                    .iter()
+                    .any(|capability| capability == "agent_selection")
+            {
+                bail!("daemon does not support model or effort selection");
+            }
+            call(&client, methods::THREAD_CREATE, json!({"command_id":command,"provider":provider.context("missing --provider")?,"cwd":cwd,"title":title,"model":model,"effort":effort}), json_mode).await?;
+        }
         ["thread", "list"] => call(&client, methods::THREAD_LIST, json!({}), json_mode).await?,
-        ["thread", "show", id] => call(&client, methods::THREAD_GET, json!({"thread_id":ThreadId(Uuid::parse_str(id)?)}), json_mode).await?,
-        ["thread", "cancel", id] => call(&client, methods::TURN_CANCEL, json!({"command_id":command,"thread_id":ThreadId(Uuid::parse_str(id)?)}), json_mode).await?,
+        ["thread", "show", id] => {
+            call(
+                &client,
+                methods::THREAD_GET,
+                json!({"thread_id":ThreadId(Uuid::parse_str(id)?)}),
+                json_mode,
+            )
+            .await?
+        }
+        ["thread", "cancel", id] => {
+            call(
+                &client,
+                methods::TURN_CANCEL,
+                json!({"command_id":command,"thread_id":ThreadId(Uuid::parse_str(id)?)}),
+                json_mode,
+            )
+            .await?
+        }
         ["permission", "respond", thread, request, decision] => {
-            let decision = match *decision { "allow" => "allow", "allow-session" => "allow_for_session", "deny" => "deny", _ => bail!("invalid permission decision") };
+            let decision = match *decision {
+                "allow" => "allow",
+                "allow-session" => "allow_for_session",
+                "deny" => "deny",
+                _ => bail!("invalid permission decision"),
+            };
             call(&client, methods::PERMISSION_RESPOND, json!({"command_id":command,"thread_id":ThreadId(Uuid::parse_str(thread)?),"request_id":PermissionRequestId(Uuid::parse_str(request)?),"decision":decision}), json_mode).await?;
         }
         ["thread", "send", id, text] => {
+            if (model.is_some() || effort.is_some())
+                && !client
+                    .hello()
+                    .await?
+                    .capabilities
+                    .iter()
+                    .any(|capability| capability == "agent_selection")
+            {
+                bail!("daemon does not support model or effort selection");
+            }
             let id = ThreadId(Uuid::parse_str(id)?);
-            let mut subscription = if no_follow { None } else { Some(client.subscribe(None).await?) };
-            let result: Value = client.request(methods::THREAD_SEND, &json!({"command_id":command,"thread_id":id,"text":text})).await?;
-            if no_follow || json_mode { output(&result, json_mode)?; }
+            let mut subscription = if no_follow {
+                None
+            } else {
+                Some(client.subscribe(None).await?)
+            };
+            let result: Value = client
+                .request(
+                    methods::THREAD_SEND,
+                    &json!({"command_id":command,"thread_id":id,"text":text,"model":model,"effort":effort}),
+                )
+                .await?;
+            if no_follow || json_mode {
+                output(&result, json_mode)?;
+            }
             if let Some(ref mut stream) = subscription {
                 let turn = TurnId(Uuid::parse_str(result["turn_id"].as_str().context("missing turn id")?)?);
                 loop {
                     let event = stream.next().await?;
-                    if event.thread_id != id || event.turn_id != Some(turn) { continue; }
-                    if json_mode { output(&serde_json::to_value(&event)?, true)?; }
-                    else if let EventPayload::TextDelta { text } = &event.event.payload { print!("{text}"); io::stdout().flush()?; }
-                    if matches!(event.event.payload, EventPayload::TurnEnd { .. }) { if !json_mode { println!(); } break; }
+                    if event.thread_id != id || event.turn_id != Some(turn) {
+                        continue;
+                    }
+                    if json_mode {
+                        output(&serde_json::to_value(&event)?, true)?;
+                    } else if let EventPayload::TextDelta { text } = &event.event.payload {
+                        print!("{text}");
+                        io::stdout().flush()?;
+                    }
+                    if matches!(event.event.payload, EventPayload::TurnEnd { .. }) {
+                        if !json_mode {
+                            println!();
+                        }
+                        break;
+                    }
                 }
             }
         }
         ["events", "tail"] => {
             let mut stream = client.subscribe(after).await?;
-            loop { let event = stream.next().await?; if thread_filter.is_none_or(|id| id == event.thread_id) { output(&serde_json::to_value(event)?, json_mode)?; } }
+            loop {
+                let event = stream.next().await?;
+                if thread_filter.is_none_or(|id| id == event.thread_id) {
+                    output(&serde_json::to_value(event)?, json_mode)?;
+                }
+            }
         }
-        _ => bail!("usage: regia [--json] [--socket PATH | --connect-cmd CMD] daemon status|stop | thread new|list|show|send|cancel | permission respond | events tail"),
+        _ => bail!(
+            "usage: regia [--json] [--socket PATH | --connect-cmd CMD] daemon status|stop | workspace new|list | thread new|list|show|send|cancel | permission respond | events tail"
+        ),
     }
     Ok(())
 }

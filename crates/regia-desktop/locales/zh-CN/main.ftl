@@ -118,3 +118,21 @@ chat-event-truncated = 事件内容已截断。
 chat-event-truncated-bytes = 事件内容已截断（原始大小：{ $bytes } 字节）。
 chat-event-unavailable = 事件过大，内容无法显示。
 chat-event-unavailable-bytes = 事件过大，内容无法显示（原始大小：{ $bytes } 字节）。
+workspace-add = 添加工作区
+workspace-new-thread = 在工作区中新建会话
+workspace-toggle = 展开或折叠工作区
+workspace-unassigned = 其他会话
+
+status-workspace = 工作区：{ $workspace }
+agent-provider = 新会话 Agent
+agent-model = 模型
+agent-effort = 思考等级
+agent-default = 默认
+
+status-model = 模型：{ $model }
+status-effort = 思考等级：{ $effort }
+agent-custom-model = 自定义模型…
+agent-custom-model-placeholder = 模型名称
+agent-apply = 应用
+agent-cancel = 取消
+workspace-path-placeholder = 目录的绝对路径

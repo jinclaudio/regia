@@ -80,7 +80,7 @@ pub async fn connection_tracked(
                         break;
                     }
                     handshake = true;
-                    let result = HelloResult { protocol: ProtocolVersion::CURRENT, daemon_version: env!("CARGO_PKG_VERSION").into(), host_id: core.host_id(), capabilities: vec!["targeted_cancel".into()] };
+                    let result = HelloResult { protocol: ProtocolVersion::CURRENT, daemon_version: env!("CARGO_PKG_VERSION").into(), host_id: core.host_id(), capabilities: vec!["targeted_cancel".into(), "workspaces".into(), "agent_selection".into()] };
                     write_line(&mut writer, &Response::ok(request.id, result)?).await?;
                     continue;
                 }
@@ -182,6 +182,80 @@ async fn dispatch(core: &Core, request: Request, started_ms: i64) -> Response {
         );
     }
     let result: Result<Value, ProtocolError> = match request.method.as_str() {
+        methods::WORKSPACE_LIST => core
+            .readers()
+            .execute(|conn| Ok(regia_storage::ReadStore::new(conn).workspaces()?))
+            .await
+            .map(|workspaces| json!(methods::WorkspaceListResult { workspaces }))
+            .map_err(map_error),
+        methods::WORKSPACE_CREATE => match serde_json::from_value::<methods::WorkspaceCreateParams>(request.params) {
+            Ok(params) => {
+                let path = std::path::Path::new(&params.path);
+                if !path.is_absolute() || !path.is_dir() {
+                    Err(ProtocolError::new(ErrorKind::WorkspaceNotFound).param("path", params.path))
+                } else {
+                    let path = match path.canonicalize() {
+                        Ok(path) => path,
+                        Err(_) => {
+                            return Response::err(
+                                id,
+                                ProtocolError::new(ErrorKind::WorkspaceNotFound).param("path", params.path),
+                            );
+                        }
+                    };
+                    let Some(canonical_path) = path.to_str().map(str::to_owned) else {
+                        return Response::err(
+                            id,
+                            ProtocolError::new(ErrorKind::InvalidParams).param("reason", "path_not_utf8"),
+                        );
+                    };
+                    let name = params.name.unwrap_or_else(|| {
+                        path.file_name()
+                            .unwrap_or(path.as_os_str())
+                            .to_string_lossy()
+                            .into_owned()
+                    });
+                    if name.trim().is_empty() {
+                        Err(ProtocolError::new(ErrorKind::InvalidParams).param("reason", "empty_name"))
+                    } else {
+                        let workspace = methods::WorkspaceInfo {
+                            workspace_id: regia_protocol::ids::WorkspaceId::new(),
+                            name,
+                            path: canonical_path,
+                            created_ms: std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_millis()
+                                .min(i64::MAX as u128) as i64,
+                        };
+                        core.store()
+                            .execute(move |store| store.create_workspace(&workspace))
+                            .await
+                            .map(|workspace| json!(workspace))
+                            .map_err(map_error)
+                    }
+                }
+            }
+            Err(_) => Err(ProtocolError::new(ErrorKind::InvalidParams)),
+        },
+        methods::WORKSPACE_RENAME => match serde_json::from_value::<methods::WorkspaceRenameParams>(request.params) {
+            Ok(params) if !params.name.trim().is_empty() => core
+                .store()
+                .execute(move |store| store.rename_workspace(params.workspace_id, &params.name))
+                .await
+                .map(|updated| json!({"updated": updated}))
+                .map_err(map_error),
+            _ => Err(ProtocolError::new(ErrorKind::InvalidParams)),
+        },
+        methods::WORKSPACE_REMOVE => match serde_json::from_value::<methods::WorkspaceRef>(request.params) {
+            Ok(params) => core
+                .store()
+                .execute(move |store| store.remove_workspace(params.workspace_id))
+                .await
+                .map(|removed| json!({"removed": removed}))
+                .map_err(map_error),
+            Err(_) => Err(ProtocolError::new(ErrorKind::InvalidParams)),
+        },
         methods::DAEMON_STATUS => core
             .readers()
             .execute(|conn| {

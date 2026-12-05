@@ -444,3 +444,50 @@ async fn oversized_native_event_omits_raw_but_keeps_type() {
     assert_eq!(value["truncated"], true);
     server.abort();
 }
+
+#[tokio::test]
+async fn workspaces_are_reused_and_cannot_delete_thread_history() {
+    let (dir, core, client, server) = setup().await;
+    let path = dir.path().to_str().unwrap();
+    let first: methods::WorkspaceInfo = client
+        .request(methods::WORKSPACE_CREATE, &json!({"path":path}))
+        .await
+        .unwrap();
+    let again: methods::WorkspaceInfo = client
+        .request(methods::WORKSPACE_CREATE, &json!({"path":path}))
+        .await
+        .unwrap();
+    assert_eq!(first.workspace_id, again.workspace_id);
+    let result: methods::WorkspaceListResult = client.request(methods::WORKSPACE_LIST, &json!({})).await.unwrap();
+    assert_eq!(result.workspaces.len(), 1);
+    let thread = core.create_thread("fake", dir.path().to_owned(), None).await.unwrap();
+    let result: Value = client
+        .request(methods::WORKSPACE_REMOVE, &json!({"workspace_id":first.workspace_id}))
+        .await
+        .unwrap();
+    assert_eq!(result["removed"], false);
+    assert!(
+        core.readers()
+            .execute(move |conn| Ok(regia_storage::ReadStore::new(conn).thread(thread.thread_id)?))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let result: Value = client
+        .request(
+            methods::WORKSPACE_RENAME,
+            &json!({"workspace_id":first.workspace_id,"name":"Renamed"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result["updated"], true);
+    let result: methods::WorkspaceListResult = client.request(methods::WORKSPACE_LIST, &json!({})).await.unwrap();
+    assert_eq!(result.workspaces[0].name, "Renamed");
+    assert!(
+        client
+            .request::<_, Value>(methods::WORKSPACE_CREATE, &json!({"path":"relative"}))
+            .await
+            .is_err()
+    );
+    server.abort();
+}

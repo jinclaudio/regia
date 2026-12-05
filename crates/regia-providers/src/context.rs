@@ -17,6 +17,9 @@ pub struct SessionContext {
     pub resume: Option<NativeSessionId>,
     /// 会话标题，供 Adapter 生成日志等使用；不用于协议文案。
     pub title: Option<String>,
+    /// Optional model and reasoning effort for this process.
+    pub model: Option<String>,
+    pub effort: Option<String>,
 }
 
 impl SessionContext {
@@ -26,6 +29,8 @@ impl SessionContext {
             env: Vec::new(),
             resume: None,
             title: None,
+            model: None,
+            effort: None,
         }
     }
 

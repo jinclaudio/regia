@@ -209,6 +209,8 @@ fn method_param_snapshots() {
     assert_json_snapshot!(
         "params__thread_create",
         ThreadCreateParams {
+            model: None,
+            effort: None,
             command_id: command(),
             provider: "claude-code".into(),
             cwd: "/home/user/project".into(),
@@ -218,6 +220,8 @@ fn method_param_snapshots() {
     assert_json_snapshot!(
         "params__thread_create_minimal",
         ThreadCreateParams {
+            model: None,
+            effort: None,
             command_id: command(),
             provider: "codex".into(),
             cwd: "/tmp".into(),
@@ -227,6 +231,8 @@ fn method_param_snapshots() {
     assert_json_snapshot!(
         "params__thread_send",
         ThreadSendParams {
+            model: None,
+            effort: None,
             command_id: command(),
             thread_id: thread(),
             text: "run the tests".into(),
@@ -309,6 +315,9 @@ fn method_param_snapshots() {
     assert_json_snapshot!(
         "thread_info",
         ThreadInfo {
+            workspace_id: None,
+            model: None,
+            effort: None,
             thread_id: thread(),
             provider: "claude-code".into(),
             cwd: "/home/user/project".into(),
@@ -323,6 +332,7 @@ fn method_param_snapshots() {
     assert_json_snapshot!(
         "provider_info",
         ProviderInfo {
+            models: Vec::new(),
             id: "claude-code".into(),
             available: true,
             version: Some("2.1.335".into()),

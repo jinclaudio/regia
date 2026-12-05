@@ -234,6 +234,10 @@ pub struct TurnStartParams {
     pub thread_id: String,
     pub input: Vec<UserInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
     /// 便于把服务端回合与本地回合对账（诊断用；服务端不要求唯一）。
     #[serde(default, skip_serializing_if = "Option::is_none")]

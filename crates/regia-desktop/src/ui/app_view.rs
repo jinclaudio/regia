@@ -11,7 +11,11 @@ use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, TitleBar, WindowExt as _,
     button::{Button, ButtonVariants as _},
-    h_flex, v_flex,
+    dialog::DialogFooter,
+    h_flex,
+    input::{Input, InputState},
+    menu::{DropdownMenu as _, PopupMenuItem},
+    v_flex,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -45,6 +49,10 @@ const DRIVER_RUNTIME: &str = "regia-driver-runtime";
 #[derive(Debug, Clone, PartialEq)]
 struct ShellKey {
     rows: Vec<sidebar::ThreadRow>,
+    workspaces: Vec<regia_protocol::methods::WorkspaceInfo>,
+    workspace_support: bool,
+    agent_support: bool,
+    providers: Vec<regia_protocol::methods::ProviderInfo>,
     selected: Option<ThreadId>,
     connection: crate::backend::ConnectionState,
     language: Language,
@@ -229,6 +237,10 @@ impl AppView {
             focus_handle: cx.focus_handle(),
             key: ShellKey {
                 rows: Vec::new(),
+                workspaces: Vec::new(),
+                workspace_support: false,
+                agent_support: false,
+                providers: Vec::new(),
                 selected: None,
                 connection: crate::backend::ConnectionState::Connecting,
                 language: Language::En,
@@ -364,6 +376,18 @@ impl AppView {
 
         let key = ShellKey {
             rows: sidebar::rows(&self.state),
+            workspaces: self.state.workspaces.clone(),
+            workspace_support: self
+                .state
+                .hello
+                .as_ref()
+                .is_some_and(|hello| hello.capabilities.iter().any(|c| c == "workspaces")),
+            agent_support: self
+                .state
+                .hello
+                .as_ref()
+                .is_some_and(|hello| hello.capabilities.iter().any(|c| c == "agent_selection")),
+            providers: self.state.providers.clone(),
             selected: self.state.view.selected(),
             connection: self.state.connection(),
             language: self.state.language(),
@@ -454,6 +478,8 @@ impl AppView {
             provider,
             cwd,
             title: None,
+            model: self.state.draft_model.clone(),
+            effort: self.state.draft_effort.clone(),
         });
         self.focus_composer(window, cx);
     }
@@ -461,6 +487,18 @@ impl AppView {
     pub fn select_thread(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
         if !self.state.view.select(Some(thread_id)) {
             return;
+        }
+        self.state.discard_pending_renders();
+        if let Some(thread) = self.state.view.thread(thread_id) {
+            self.state.draft_provider = thread.info.provider.clone();
+            let options = self
+                .state
+                .agent_options
+                .get(&thread_id)
+                .cloned()
+                .unwrap_or_else(|| (thread.info.model.clone(), thread.info.effort.clone()));
+            self.state.draft_model = options.0;
+            self.state.draft_effort = options.1;
         }
         self.state.request_history(thread_id, false);
         if self.refresh(cx) {
@@ -517,6 +555,242 @@ impl AppView {
     }
 
     /// 发送输入框内容；成功后清空。忙碌时不发送。
+    fn open_workspace_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let title = self.state.text("workspace-add");
+        let placeholder = self.state.text("workspace-path-placeholder");
+        let apply = self.state.text("agent-apply");
+        let cancel = self.state.text("agent-cancel");
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+        let view = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let input_for_click = input.clone();
+            let view = view.clone();
+            dialog.title(title.clone()).child(Input::new(&input)).footer(
+                DialogFooter::new()
+                    .child(
+                        Button::new("workspace-cancel")
+                            .ghost()
+                            .label(cancel.clone())
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(Button::new("workspace-create").primary().label(apply.clone()).on_click(
+                        move |_, window, cx| {
+                            let path = input_for_click.read(cx).value().trim().to_owned();
+                            if path.is_empty() {
+                                return;
+                            }
+                            if let Some(view) = view.upgrade() {
+                                view.update(cx, |view, _| {
+                                    let _ = view.state.commands.send(UiCommand::CreateWorkspace { path });
+                                });
+                            }
+                            window.close_dialog(cx);
+                        },
+                    )),
+            )
+        });
+    }
+
+    fn open_custom_model(&mut self, selected: Option<ThreadId>, window: &mut Window, cx: &mut Context<Self>) {
+        let title = self.state.text("agent-custom-model");
+        let placeholder = self.state.text("agent-custom-model-placeholder");
+        let apply = self.state.text("agent-apply");
+        let cancel = self.state.text("agent-cancel");
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+        let view = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let input_for_click = input.clone();
+            let view = view.clone();
+            dialog.title(title.clone()).child(Input::new(&input)).footer(
+                DialogFooter::new()
+                    .child(
+                        Button::new("custom-model-cancel")
+                            .ghost()
+                            .label(cancel.clone())
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(
+                        Button::new("custom-model-apply")
+                            .primary()
+                            .label(apply.clone())
+                            .on_click(move |_, window, cx| {
+                                let name = input_for_click.read(cx).value().trim().to_owned();
+                                if name.is_empty() {
+                                    return;
+                                }
+                                if let Some(view) = view.upgrade() {
+                                    view.update(cx, |view, cx| {
+                                        if let Some(id) = selected {
+                                            view.state.agent_options.entry(id).or_default().0 = Some(name.clone());
+                                        }
+                                        view.state.draft_model = Some(name);
+                                        cx.notify();
+                                    });
+                                }
+                                window.close_dialog(cx);
+                            }),
+                    ),
+            )
+        });
+    }
+
+    fn agent_controls(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let active_thread = self.state.view.selected();
+        let selected_thread = active_thread.filter(|_| {
+            self.state
+                .selected_thread()
+                .is_some_and(|thread| thread.info.provider == self.state.draft_provider)
+        });
+        let provider_id = self.state.draft_provider.clone();
+        let models = self
+            .state
+            .providers
+            .iter()
+            .find(|p| p.id == provider_id)
+            .map(|p| p.models.clone())
+            .unwrap_or_default();
+        let options = if let Some(id) = selected_thread {
+            self.state.agent_options.get(&id).cloned().unwrap_or_default()
+        } else {
+            (self.state.draft_model.clone(), self.state.draft_effort.clone())
+        };
+        let default_label = self.state.text("agent-default");
+        let model_label = format!(
+            "{}: {}",
+            self.state.text("agent-model"),
+            options.0.as_deref().unwrap_or(&default_label)
+        );
+        let effort_label = format!(
+            "{}: {}",
+            self.state.text("agent-effort"),
+            options.1.as_deref().unwrap_or(&default_label)
+        );
+        let efforts = models
+            .iter()
+            .find(|m| Some(&m.id) == options.0.as_ref())
+            .or_else(|| models.iter().find(|m| m.is_default))
+            .or_else(|| models.first())
+            .map(|m| m.efforts.clone())
+            .unwrap_or_default();
+        let providers: Vec<_> = self
+            .state
+            .providers
+            .iter()
+            .filter(|p| p.available)
+            .map(|p| p.id.clone())
+            .collect();
+        let draft_provider = self.state.draft_provider.clone();
+        let provider_view = cx.entity().downgrade();
+        let model_view = cx.entity().downgrade();
+        let custom_label = self.state.text("agent-custom-model");
+        let effort_view = cx.entity().downgrade();
+        let model_current = options.0;
+        let effort_current = options.1;
+        let locked = selected_thread.is_some_and(|id| self.pending_send.contains_key(&id));
+        h_flex()
+            .gap_1()
+            .items_center()
+            .child(
+                Button::new("agent-provider")
+                    .ghost()
+                    .xsmall()
+                    .label(format!("{}: {}", self.state.text("agent-provider"), draft_provider))
+                    .dropdown_menu(move |mut menu, _, _| {
+                        for provider in providers.clone() {
+                            let view = provider_view.clone();
+                            let checked = provider == draft_provider;
+                            menu = menu.item(PopupMenuItem::new(provider.clone()).checked(checked).on_click(
+                                move |_, _, cx| {
+                                    if let Some(view) = view.upgrade() {
+                                        view.update(cx, |view, cx| {
+                                            view.state.draft_provider = provider.clone();
+                                            view.state.draft_model = None;
+                                            view.state.draft_effort = None;
+                                            cx.notify();
+                                        });
+                                    }
+                                },
+                            ));
+                        }
+                        menu
+                    }),
+            )
+            .child(
+                Button::new("agent-model")
+                    .ghost()
+                    .xsmall()
+                    .label(model_label)
+                    .disabled(locked)
+                    .dropdown_menu(move |mut menu, _, _| {
+                        for model in models.clone() {
+                            let view = model_view.clone();
+                            let checked = model_current.as_deref() == Some(model.id.as_str());
+                            menu = menu.item(PopupMenuItem::new(model.id.clone()).checked(checked).on_click(
+                                move |_, _, cx| {
+                                    if let Some(view) = view.upgrade() {
+                                        view.update(cx, |view, cx| {
+                                            if let Some(id) = selected_thread {
+                                                let value = view.state.agent_options.entry(id).or_default();
+                                                value.0 = Some(model.id.clone());
+                                                value.1 = model
+                                                    .default_effort
+                                                    .clone()
+                                                    .or_else(|| model.efforts.first().cloned());
+                                                view.state.draft_model = value.0.clone();
+                                                view.state.draft_effort = value.1.clone();
+                                            } else {
+                                                view.state.draft_model = Some(model.id.clone());
+                                                view.state.draft_effort = model
+                                                    .default_effort
+                                                    .clone()
+                                                    .or_else(|| model.efforts.first().cloned());
+                                            }
+                                            cx.notify();
+                                        });
+                                    }
+                                },
+                            ));
+                        }
+                        let view = model_view.clone();
+                        menu.item(PopupMenuItem::new(custom_label.clone()).on_click(move |_, window, cx| {
+                            if let Some(view) = view.upgrade() {
+                                view.update(cx, |view, cx| view.open_custom_model(selected_thread, window, cx));
+                            }
+                        }))
+                    }),
+            )
+            .child(
+                Button::new("agent-effort")
+                    .ghost()
+                    .xsmall()
+                    .label(effort_label)
+                    .disabled(locked || efforts.is_empty())
+                    .dropdown_menu(move |mut menu, _, _| {
+                        for effort in efforts.clone() {
+                            let view = effort_view.clone();
+                            let checked = effort_current.as_deref() == Some(effort.as_str());
+                            menu = menu.item(PopupMenuItem::new(effort.clone()).checked(checked).on_click(
+                                move |_, _, cx| {
+                                    if let Some(view) = view.upgrade() {
+                                        view.update(cx, |view, cx| {
+                                            if let Some(id) = selected_thread {
+                                                view.state.agent_options.entry(id).or_default().1 =
+                                                    Some(effort.clone());
+                                                view.state.draft_effort = Some(effort.clone());
+                                            } else {
+                                                view.state.draft_effort = Some(effort.clone());
+                                            }
+                                            cx.notify();
+                                        });
+                                    }
+                                },
+                            ));
+                        }
+                        menu
+                    }),
+            )
+    }
+
     fn send_message(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if !self.state.connection().is_online() {
             return;
@@ -537,10 +811,13 @@ impl AppView {
             return;
         }
         let command_id = pending.map_or_else(CommandId::new, |pending| pending.command_id);
+        let (model, effort) = self.state.agent_options.get(&thread_id).cloned().unwrap_or_default();
         if self.state.dispatch_command(UiCommand::SendMessage {
             command_id,
             thread_id,
             text: text.clone(),
+            model,
+            effort,
         }) {
             self.pending_send.insert(
                 thread_id,
@@ -585,10 +862,50 @@ impl Render for AppView {
                 }
             }
         };
+        let on_add = cx.listener(|this, _: &ClickEvent, window, cx| {
+            this.open_workspace_dialog(window, cx);
+        });
+        let on_workspace_new = {
+            let view = cx.entity().downgrade();
+            move |id: regia_protocol::ids::WorkspaceId, _: &ClickEvent, window: &mut Window, cx: &mut App| {
+                if let Some(view) = view.upgrade() {
+                    view.update(cx, |view, cx| {
+                        if let Some(workspace) = view
+                            .state
+                            .workspaces
+                            .iter()
+                            .find(|workspace| workspace.workspace_id == id)
+                        {
+                            view.state.draft_cwd = workspace.path.clone();
+                            view.create_thread(window, cx);
+                        }
+                    });
+                }
+            }
+        };
+        let on_toggle = {
+            let view = cx.entity().downgrade();
+            move |id: regia_protocol::ids::WorkspaceId, _: &ClickEvent, _: &mut Window, cx: &mut App| {
+                if let Some(view) = view.upgrade() {
+                    view.update(cx, |view, cx| {
+                        if !view.state.collapsed_workspaces.remove(&id) {
+                            view.state.collapsed_workspaces.insert(id);
+                        }
+                        cx.notify();
+                    });
+                }
+            }
+        };
         let on_settings = cx.listener(|this, _: &ClickEvent, window, cx| {
             this.open_settings(window, cx);
         });
 
+        let agent_support = self
+            .state
+            .hello
+            .as_ref()
+            .is_some_and(|hello| hello.capabilities.iter().any(|c| c == "agent_selection"));
+        let agent_controls = self.agent_controls(cx);
         let can_send = self.key.can_send;
         let on_send = cx.listener(|this, _: &ClickEvent, window, cx| {
             this.send_message(window, cx);
@@ -682,7 +999,15 @@ impl Render for AppView {
                             .h_full()
                             .w(px(SIDEBAR_WIDTH))
                             .flex_shrink_0()
-                            .child(sidebar::render(&self.state, &rows, on_new, on_select, cx)),
+                            .child(sidebar::render(
+                                &self.state,
+                                &rows,
+                                on_new,
+                                on_select,
+                                on_add,
+                                on_workspace_new,
+                                on_toggle,
+                            )),
                     )
                     .child(
                         v_flex()
@@ -810,6 +1135,7 @@ impl Render for AppView {
                                     .when_some(self.state.notice_text(), |this, notice| {
                                         this.child(div().text_xs().text_color(theme.warning).child(notice))
                                     })
+                                    .when(agent_support, |this| this.child(agent_controls))
                                     .child(
                                         h_flex()
                                             .w_full()

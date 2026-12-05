@@ -134,6 +134,17 @@ pub trait Backend: Send + Sync + 'static {
     /// 协议握手。`hello` 必须先于其他方法。
     async fn hello(&self, params: HelloParams) -> Result<HelloResult, ProtocolError>;
 
+    async fn list_workspaces(&self) -> Result<regia_protocol::methods::WorkspaceListResult, ProtocolError> {
+        Err(ProtocolError::new(regia_protocol::ErrorKind::MethodNotFound))
+    }
+
+    async fn create_workspace(
+        &self,
+        _params: regia_protocol::methods::WorkspaceCreateParams,
+    ) -> Result<regia_protocol::methods::WorkspaceInfo, ProtocolError> {
+        Err(ProtocolError::new(regia_protocol::ErrorKind::MethodNotFound))
+    }
+
     async fn create_thread(&self, params: ThreadCreateParams) -> Result<ThreadCreateResult, CommandError>;
 
     async fn list_threads(&self) -> Result<ThreadListResult, ProtocolError>;
@@ -233,6 +244,7 @@ mod tests {
     fn picks_first_available_provider() {
         let providers = vec![
             ProviderInfo {
+                models: Vec::new(),
                 id: "codex".into(),
                 available: false,
                 version: None,
@@ -240,6 +252,7 @@ mod tests {
                 unavailable_reason: Some("not on PATH".into()),
             },
             ProviderInfo {
+                models: Vec::new(),
                 id: "claude_code".into(),
                 available: true,
                 version: Some("2.1.335".into()),

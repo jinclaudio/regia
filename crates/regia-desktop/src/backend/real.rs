@@ -336,6 +336,21 @@ impl Backend for RealBackend {
             .map_err(|_| ProtocolError::new(ErrorKind::Internal).detail("daemon unavailable"))??;
         self.client.hello().await.map_err(protocol_error)
     }
+    async fn list_workspaces(&self) -> Result<regia_protocol::methods::WorkspaceListResult, ProtocolError> {
+        self.client
+            .request(regia_protocol::methods::WORKSPACE_LIST, &serde_json::json!({}))
+            .await
+            .map_err(protocol_error)
+    }
+    async fn create_workspace(
+        &self,
+        params: regia_protocol::methods::WorkspaceCreateParams,
+    ) -> Result<regia_protocol::methods::WorkspaceInfo, ProtocolError> {
+        self.client
+            .request(regia_protocol::methods::WORKSPACE_CREATE, &params)
+            .await
+            .map_err(protocol_error)
+    }
     async fn create_thread(&self, p: ThreadCreateParams) -> Result<ThreadCreateResult, CommandError> {
         self.client.request(THREAD_CREATE, &p).await.map_err(command_error)
     }

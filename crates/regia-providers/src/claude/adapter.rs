@@ -172,6 +172,12 @@ impl ClaudeAdapter {
             // 不传 --permission-mode，用户自己的权限配置继续生效。
             command.arg("--permission-prompt-tool").arg("stdio");
         }
+        if let Some(model) = &ctx.model {
+            command.arg("--model").arg(model);
+        }
+        if let Some(effort) = &ctx.effort {
+            command.arg("--effort").arg(effort);
+        }
         if let Some(resume) = &ctx.resume {
             command.arg("--resume").arg(&resume.0);
         }
@@ -289,6 +295,21 @@ impl ProviderAdapter for ClaudeAdapter {
 
     fn capabilities(&self) -> Capabilities {
         self.session_capabilities()
+    }
+
+    async fn models(&self) -> Vec<regia_protocol::methods::ProviderModel> {
+        ["sonnet", "opus", "fable"]
+            .into_iter()
+            .map(|id| regia_protocol::methods::ProviderModel {
+                id: id.into(),
+                is_default: false,
+                efforts: ["low", "medium", "high", "xhigh", "max"]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+                default_effort: None,
+            })
+            .collect()
     }
 
     async fn start_session(&self, ctx: SessionContext) -> Result<Session, ProviderError> {
@@ -717,6 +738,11 @@ impl SessionDriver for ClaudeSession {
     }
 
     async fn send(&self, turn_id: TurnId, input: TurnInput) -> Result<(), ProviderError> {
+        if input.model.is_some() || input.effort.is_some() {
+            return Err(ProviderError::unavailable(
+                "claude turn options require session restart",
+            ));
+        }
         // 登记与入队在同一临界区：任何 interrupt 帧都不可能插到本回合的用户帧之前。
         let ack = {
             let mut state = self.shared.lock().expect("claude state poisoned");

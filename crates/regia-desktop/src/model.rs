@@ -1116,6 +1116,9 @@ mod tests {
 
     fn thread_info(thread_id: ThreadId) -> ThreadInfo {
         ThreadInfo {
+            workspace_id: None,
+            model: None,
+            effort: None,
             thread_id,
             provider: "claude_code".into(),
             cwd: "/tmp/project".into(),
